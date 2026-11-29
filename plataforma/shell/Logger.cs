@@ -1,9 +1,9 @@
 using System;
 using System.IO;
 
-namespace CallCenter.Shell
+namespace Marcato.Shell
 {
-    /// <summary>Registro de errores a archivo diario en %LOCALAPPDATA%\CallCenter\logs.</summary>
+    /// <summary>Registro de errores a archivo diario en %LOCALAPPDATA%\Marcato\logs.</summary>
     internal static class Logger
     {
         private static readonly object Gate = new object();
@@ -17,7 +17,7 @@ namespace CallCenter.Shell
             {
                 _dir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "CallCenter", "logs");
+                    "Marcato", "logs");
                 Directory.CreateDirectory(_dir);
                 Cleanup(7);
             }

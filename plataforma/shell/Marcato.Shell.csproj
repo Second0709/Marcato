@@ -6,8 +6,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>disable</ImplicitUsings>
     <Nullable>disable</Nullable>
-    <AssemblyName>CallCenter.Shell</AssemblyName>
-    <RootNamespace>CallCenter.Shell</RootNamespace>
+    <AssemblyName>Marcato.Shell</AssemblyName>
+    <RootNamespace>Marcato.Shell</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>

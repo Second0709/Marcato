@@ -8,7 +8,7 @@ param(
     [int]$DurationMinutes = 60,
     [int]$IntervalSeconds = 10,
     [string]$Out = "memoria.csv",
-    [string]$ShellName = "CallCenter.Shell"
+    [string]$ShellName = "Marcato.Shell"
 )
 
 $cores = [Environment]::ProcessorCount

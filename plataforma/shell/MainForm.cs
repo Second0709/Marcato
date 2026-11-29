@@ -9,7 +9,7 @@ using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-namespace CallCenter.Shell
+namespace Marcato.Shell
 {
     /// <summary>
     /// Ventana única que contiene el WebView2. No contiene lógica de negocio:
@@ -32,7 +32,7 @@ namespace CallCenter.Shell
         {
             _cfg = cfg;
 
-            Text = "[Nombre del producto]";
+            Text = "Marcato";
             ClientSize = new Size(1280, 800);
             MinimumSize = new Size(1000, 700);
             StartPosition = FormStartPosition.CenterScreen;
@@ -109,7 +109,7 @@ namespace CallCenter.Shell
             menu.Items.Add("Salir", null, (s, e) => ExitApp());
 
             _tray.Icon = SystemIcons.Application; // Reemplazar por el icono del producto.
-            _tray.Text = "[Nombre del producto]";
+            _tray.Text = "Marcato";
             _tray.ContextMenuStrip = menu;
             _tray.DoubleClick += (s, e) => ShowFromTray();
             _tray.Visible = true;
@@ -139,7 +139,7 @@ namespace CallCenter.Shell
             {
                 string userData = string.IsNullOrWhiteSpace(_cfg.UserDataFolder)
                     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "CallCenter", "webview2")
+                        "Marcato", "webview2")
                     : _cfg.UserDataFolder;
 
                 var options = new CoreWebView2EnvironmentOptions(additionalBrowserArguments: BuildBrowserArguments());

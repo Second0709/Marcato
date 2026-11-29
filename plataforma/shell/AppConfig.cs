@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Text.Json;
 
-namespace CallCenter.Shell
+namespace Marcato.Shell
 {
     internal sealed class AppConfig
     {

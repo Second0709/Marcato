@@ -10,7 +10,7 @@ Contenedor mínimo de WebView2 descrito en las secciones 5.1 y 6.4 del documento
 - Permisos: solo el micrófono y solo para los orígenes permitidos. Navegación fuera de ellos y ventanas emergentes: bloqueadas.
 - Parámetros de estabilidad (configurables) para que el motor no limite temporizadores ni audio con la ventana oculta o tapada.
 - Aviso de la página al shell: `{"type":"call.state","inCall":true|false}`. En llamada, el nivel de memoria es siempre normal; con la ventana oculta y sin llamada baja a «Low». El motor nunca se suspende.
-- Registro de errores en `%LOCALAPPDATA%\CallCenter\logs` (7 días).
+- Registro de errores en `%LOCALAPPDATA%\Marcato\logs` (7 días).
 
 ## Lo que aún no hace (sección 5.1)
 

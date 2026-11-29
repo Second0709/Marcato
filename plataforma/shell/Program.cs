@@ -2,12 +2,12 @@ using System;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace CallCenter.Shell
+namespace Marcato.Shell
 {
     internal static class Program
     {
-        private const string MutexName = "Local\\CallCenter.Shell.SingleInstance";
-        private const string ActivateName = "Local\\CallCenter.Shell.Activate";
+        private const string MutexName = "Local\\Marcato.Shell.SingleInstance";
+        private const string ActivateName = "Local\\Marcato.Shell.Activate";
 
         [STAThread]
         private static void Main()
