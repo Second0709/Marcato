@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Página de prueba del shell</title>
+<style>
+  body{font:14px/1.5 'Segoe UI',system-ui,sans-serif;margin:0;padding:24px;background:#F4F5F7;color:#1B1F24}
+  h1{font-size:18px;margin:0 0 16px}
+  .card{background:#fff;border:1px solid #D9DCE1;border-radius:8px;padding:16px;margin-bottom:16px;max-width:760px}
+  button{font:inherit;min-height:40px;padding:0 16px;margin:0 8px 8px 0;border:1px solid #B8BEC8;background:#fff;border-radius:6px;cursor:pointer}
+  pre{margin:8px 0 0;white-space:pre-wrap}
+  .mut{color:#5B6470}
+</style>
+</head>
+<body>
+<h1>Página de prueba del shell (sin lógica de negocio)</h1>
+
+<div class="card">
+  <strong>1. Puente con el shell</strong>
+  <p class="mut">El shell debe registrar el cambio de estado de llamada en su archivo de log.</p>
+  <button id="callOn">Simular: en llamada</button>
+  <button id="callOff">Simular: fin de llamada</button>
+  <pre id="bridge"></pre>
+</div>
+
+<div class="card">
+  <strong>2. Micrófono</strong>
+  <p class="mut">Debe concederse sin ventana de permiso (el shell lo permite para este origen).</p>
+  <button id="mic">Probar micrófono</button>
+  <pre id="micOut"></pre>
+</div>
+
+<div class="card">
+  <strong>3. Deriva del temporizador</strong>
+  <p class="mut">Minimiza o tapa la ventana unos minutos y vuelve. Con los parámetros de estabilidad activos, la deriva máxima debe seguir baja.</p>
+  <pre id="drift">Esperando…</pre>
+</div>
+
+<script>
+(function () {
+  var hasBridge = !!(window.chrome && window.chrome.webview);
+  var bridge = document.getElementById('bridge');
+  bridge.textContent = 'Puente con el shell: ' + (hasBridge ? 'disponible' : 'NO disponible') +
+    '\nMotor: ' + navigator.userAgent;
+
+  function send(inCall) {
+    if (!hasBridge) { return; }
+    window.chrome.webview.postMessage({ type: 'call.state', inCall: inCall });
+    bridge.textContent += '\nEnviado: inCall=' + inCall;
+  }
+  document.getElementById('callOn').onclick = function () { send(true); };
+  document.getElementById('callOff').onclick = function () { send(false); };
+
+  document.getElementById('mic').onclick = function () {
+    var out = document.getElementById('micOut');
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      var t = stream.getAudioTracks()[0];
+      out.textContent = 'OK: ' + t.label + ' (' + t.readyState + ')';
+      setTimeout(function () { stream.getTracks().forEach(function (x) { x.stop(); }); }, 3000);
+    }).catch(function (e) { out.textContent = 'Error: ' + e.name + ' – ' + e.message; });
+  };
+
+  var last = performance.now(), maxDrift = 0, ticks = 0;
+  setInterval(function () {
+    var now = performance.now();
+    var drift = Math.abs(now - last - 1000);
+    if (drift > maxDrift) { maxDrift = drift; }
+    last = now; ticks++;
+    document.getElementById('drift').textContent =
+      'Ticks: ' + ticks + '\nDeriva máxima: ' + Math.round(maxDrift) + ' ms';
+  }, 1000);
+})();
+</script>
+</body>
+</html>
