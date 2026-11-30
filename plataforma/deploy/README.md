@@ -85,7 +85,7 @@ Si prefieres no usar Vagrant:
 
 Verificado con Asterisk 20 (el de Ubuntu): las plantillas cargan sin errores, el endpoint `webrtc=yes` existe, ARI responde, el WebSocket acepta el protocolo `sip` y un REGISTER recibe el desafío `401`.
 
-**No verificado:** el `Vagrantfile` y el nombre de la imagen `bento/ubuntu-24.04`, la compilación de Asterisk 22 con `install.sh`, la red de VirtualBox, el audio real y la negociación DTLS-SRTP. Eso se prueba en tu equipo con un softphone de referencia (sección 6.6). Si algo falla, pega el error o la salida de `vagrant ssh -c "sudo journalctl -u asterisk -n 100"`.
+**No verificado:** el `Vagrantfile` y la imagen `alvistack/ubuntu-24.04` (la imagen `bento/ubuntu-24.04` devolvió 404 al descargarla), la compilación de Asterisk 22 con `install.sh`, la red de VirtualBox, el audio real y la negociación DTLS-SRTP. Eso se prueba en tu equipo con un softphone de referencia (sección 6.6). Si algo falla, pega el error o la salida de `vagrant ssh -c "sudo journalctl -u asterisk -n 100"`.
 
 ## Notas
 

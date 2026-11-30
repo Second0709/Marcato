@@ -1,9 +1,11 @@
 # Marcato – servidor de pruebas (Fase 0). Requiere Vagrant y VirtualBox.
 # Uso:  vagrant up      (la primera vez compila Asterisk: 20 a 40 minutos)
 Vagrant.configure("2") do |config|
-  # Comprueba que esta imagen existe en https://portal.cloud.hashicorp.com/vagrant/discover
-  config.vm.box = "bento/ubuntu-24.04"
+  # Imagen de Ubuntu 24.04. Se puede cambiar sin editar este archivo:
+  #   $env:MARCATO_BOX="alvistack/ubuntu-24.04"; vagrant up
+  config.vm.box = ENV.fetch("MARCATO_BOX", "bento/ubuntu-24.04")
   config.vm.hostname = "marcato-server"
+  config.vm.boot_timeout = 900   # el primer arranque puede ser lento
 
   # IP de la red "solo anfitrión". Si la cambias, usa la misma en el certificado y en el archivo hosts.
   config.vm.network "private_network", ip: ENV.fetch("MARCATO_IP", "192.168.56.10")
@@ -14,6 +16,8 @@ Vagrant.configure("2") do |config|
     vb.cpus   = 2
   end
 
-  # /vagrant dentro de la VM es esta carpeta (deploy/).
-  config.vm.provision "shell", path: "server/install.sh"
+  # Dentro de la VM, /vagrant es esta carpeta (deploy/). install.sh necesita las carpetas
+  # hermanas (asterisk, certs), por eso se ejecuta desde ahí y no se copia suelto.
+  config.vm.synced_folder ".", "/vagrant"
+  config.vm.provision "shell", inline: "bash /vagrant/server/install.sh"
 end

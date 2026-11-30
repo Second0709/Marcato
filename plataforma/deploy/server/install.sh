@@ -19,8 +19,8 @@ apt-get install -y build-essential curl ca-certificates openssl ufw \
 id asterisk >/dev/null 2>&1 || \
   useradd --system --home-dir /var/lib/asterisk --shell /usr/sbin/nologin asterisk
 
-if [ -x /usr/sbin/asterisk ] && [ -f /etc/asterisk/asterisk.conf ]; then
-  echo "== Asterisk ya está instalado: se omite la compilación (borra /usr/sbin/asterisk para forzarla) =="
+if [ -x /usr/sbin/asterisk ] && [ -f /etc/asterisk/asterisk.conf ] && [ "${FORCE_BUILD:-0}" != "1" ]; then
+  echo "== Asterisk ya está instalado: se omite la compilación (usa FORCE_BUILD=1 para repetirla) =="
 else
   echo "== Descarga de Asterisk ${ASTERISK_SERIES} =="
   cd /usr/src
@@ -41,7 +41,7 @@ else
 fi
 
 echo "== Contraseñas =="
-if [ -f "$SECRETS" ]; then
+if [ -f "$SECRETS" ] && grep -q '^ARI_PASSWORD=' "$SECRETS"; then
   # Reintento: se conservan las contraseñas ya generadas.
   # shellcheck disable=SC1090
   . "$SECRETS"
