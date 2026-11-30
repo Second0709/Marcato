@@ -1,0 +1,19 @@
+# Marcato – servidor de pruebas (Fase 0). Requiere Vagrant y VirtualBox.
+# Uso:  vagrant up      (la primera vez compila Asterisk: 20 a 40 minutos)
+Vagrant.configure("2") do |config|
+  # Comprueba que esta imagen existe en https://portal.cloud.hashicorp.com/vagrant/discover
+  config.vm.box = "bento/ubuntu-24.04"
+  config.vm.hostname = "marcato-server"
+
+  # IP de la red "solo anfitrión". Si la cambias, usa la misma en el certificado y en el archivo hosts.
+  config.vm.network "private_network", ip: ENV.fetch("MARCATO_IP", "192.168.56.10")
+
+  config.vm.provider "virtualbox" do |vb|
+    vb.name   = "marcato-server"
+    vb.memory = 2048
+    vb.cpus   = 2
+  end
+
+  # /vagrant dentro de la VM es esta carpeta (deploy/).
+  config.vm.provision "shell", path: "server/install.sh"
+end

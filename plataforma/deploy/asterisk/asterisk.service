@@ -1,0 +1,17 @@
+[Unit]
+Description=Asterisk (Marcato)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=asterisk
+Group=asterisk
+RuntimeDirectory=asterisk
+ExecStart=/usr/sbin/asterisk -f -C /etc/asterisk/asterisk.conf
+ExecReload=/usr/sbin/asterisk -rx "core reload"
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
