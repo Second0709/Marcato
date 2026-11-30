@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Softphone de prueba</title>
+<style>
+  body{font:14px/1.5 'Segoe UI',system-ui,sans-serif;margin:0;padding:24px;background:#F4F5F7;color:#1B1F24}
+  h1{font-size:18px;margin:0 0 4px}
+  .card{background:#fff;border:1px solid #D9DCE1;border-radius:8px;padding:16px;margin:16px 0;max-width:760px}
+  label{display:inline-block;min-width:90px;color:#5B6470}
+  input{font:inherit;min-height:36px;padding:0 10px;margin:0 8px 8px 0;border:1px solid #B8BEC8;border-radius:6px;width:260px}
+  button{font:inherit;min-height:40px;padding:0 16px;margin:0 8px 8px 0;border:1px solid #B8BEC8;background:#fff;border-radius:6px;cursor:pointer}
+  button:disabled{color:#6B7380;background:#EEF0F3;cursor:default}
+  .chip{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#EEF0F3;color:#3B4350}
+  .ok{background:#E3F4EA;color:#0F5132}
+  .busy{background:#DCE9FA;color:#0A3D78}
+  .mut{color:#5B6470}
+  pre{margin:0;max-height:260px;overflow:auto;white-space:pre-wrap;font:12px/1.5 Consolas,monospace}
+  meter{width:260px;vertical-align:middle}
+</style>
+</head>
+<body>
+<h1>Softphone de prueba (SIP.js)</h1>
+<p class="mut"><a href="index.html">&larr; Volver a la página de prueba del shell</a>. Sin lógica de negocio: solo valida registro y audio contra Asterisk (sección 6.6).</p>
+
+<div class="card">
+  <strong>1. Conexión</strong><br><br>
+  <label for="server">Servidor</label><input id="server" value="wss://marcato.lab:8089/ws"><br>
+  <label for="domain">Dominio</label><input id="domain" value="marcato.lab"><br>
+  <label for="user">Usuario</label><input id="user" value="1001"><br>
+  <label for="pass">Contraseña</label><input id="pass" type="password" autocomplete="off"><br>
+  <button id="reg">Conectar y registrar</button>
+  <button id="unreg" disabled>Desconectar</button>
+  <span id="state" class="chip">Desconectado</span>
+  <p class="mut" style="margin:8px 0 0">La contraseña del agente 1001 está en la VM:
+  <code>vagrant ssh -c "sudo cat /root/marcato-secrets.txt"</code></p>
+</div>
+
+<div class="card">
+  <strong>2. Llamada</strong><br><br>
+  <button id="c600" disabled>Llamar 600 (eco)</button>
+  <button id="c601" disabled>Llamar 601 (tono 1004 Hz)</button>
+  <button id="hang" disabled>Colgar</button>
+  <button id="mute" disabled>Silenciar</button>
+  <div style="margin-top:8px">
+    <span class="mut">Duración:</span> <span id="dur">00:00</span> &nbsp;
+    <span class="mut">Nivel de audio recibido:</span> <meter id="level" min="0" max="1" value="0"></meter>
+  </div>
+  <p class="mut" style="margin:8px 0 0">600: habla y debes oírte con un pequeño retardo (usa auriculares para evitar acoples).
+  601: debe oírse un tono continuo y el medidor debe subir.</p>
+</div>
+
+<div class="card">
+  <strong>3. Registro</strong>
+  <pre id="log"></pre>
+</div>
+
+<audio id="remote" autoplay></audio>
+<script src="vendor/sip.bundle.js"></script>
+<script>
+(function () {
+  function $(id) { return document.getElementById(id); }
+  var user = null, timer = null, startAt = 0, ctx = null, raf = null, registered = false;
+
+  function log(msg) {
+    var pre = $('log');
+    pre.textContent += '[' + new Date().toLocaleTimeString() + '] ' + msg + '\n';
+    pre.scrollTop = pre.scrollHeight;
+  }
+  function setState(text, cls) {
+    var s = $('state');
+    s.textContent = text;
+    s.className = 'chip' + (cls ? ' ' + cls : '');
+  }
+  function notifyShell(inCall) {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage({ type: 'call.state', inCall: inCall });
+    }
+  }
+  function ui(inCall) {
+    $('c600').disabled = $('c601').disabled = inCall || !registered;
+    $('hang').disabled = $('mute').disabled = !inCall;
+    $('mute').textContent = 'Silenciar';
+  }
+
+  function startMeters() {
+    startAt = Date.now();
+    timer = setInterval(function () {
+      var s = Math.floor((Date.now() - startAt) / 1000);
+      $('dur').textContent = ('0' + Math.floor(s / 60)).slice(-2) + ':' + ('0' + (s % 60)).slice(-2);
+    }, 500);
+    waitForRemoteAudio(0);
+  }
+
+  // La pista de audio remota puede llegar unos instantes después de "contestada".
+  function waitForRemoteAudio(attempt) {
+    var stream = $('remote').srcObject;
+    var tracks = stream ? stream.getAudioTracks() : [];
+    if (tracks.length === 0) {
+      if (attempt < 12) { setTimeout(function () { if (timer) { waitForRemoteAudio(attempt + 1); } }, 250); return; }
+      log('DIAGNÓSTICO: no llegó ninguna pista de audio remota en 3 s. El servidor no está enviando audio (revisar DTLS-SRTP y puertos RTP).');
+      return;
+    }
+    log('Pista de audio remota recibida (' + tracks[0].readyState + ').');
+    try {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      var an = ctx.createAnalyser();
+      an.fftSize = 1024;
+      ctx.createMediaStreamSource(stream).connect(an);
+      var buf = new Uint8Array(an.fftSize);
+      var silent = 0;
+      (function tick() {
+        an.getByteTimeDomainData(buf);
+        var sum = 0;
+        for (var i = 0; i < buf.length; i++) { var v = (buf[i] - 128) / 128; sum += v * v; }
+        var rms = Math.sqrt(sum / buf.length);
+        $('level').value = Math.min(1, rms * 3);
+        silent = rms < 0.002 ? silent + 1 : 0;
+        if (silent === 300) { log('Aviso: 5 s seguidos sin señal de audio recibido (en 600 es normal si no hablas).'); }
+        raf = requestAnimationFrame(tick);
+      })();
+    } catch (e) { log('Medidor de nivel no disponible: ' + e.message); }
+  }
+  function stopMeters() {
+    clearInterval(timer); timer = null;
+    if (raf) { cancelAnimationFrame(raf); raf = null; }
+    if (ctx) { ctx.close(); ctx = null; }
+    $('level').value = 0;
+  }
+
+  $('reg').onclick = async function () {
+    var domain = $('domain').value.trim(), u = $('user').value.trim(), p = $('pass').value;
+    if (!p) { log('Falta la contraseña.'); return; }
+    $('reg').disabled = true;
+    setState('Conectando…', 'busy');
+
+    user = new SIP.Web.SimpleUser($('server').value.trim(), {
+      aor: 'sip:' + u + '@' + domain,
+      media: { remote: { audio: $('remote') } },
+      delegate: {
+        onServerConnect: function () { log('WebSocket conectado.'); },
+        onServerDisconnect: function (err) {
+          registered = false; ui(false);
+          log('WebSocket desconectado' + (err ? ': ' + err.message : '.'));
+          setState('Desconectado');
+          $('reg').disabled = false; $('unreg').disabled = true;
+        },
+        onRegistered: function () { registered = true; ui(false); log('Registrado como ' + u + '.'); setState('Registrado', 'ok'); },
+        onUnregistered: function () { registered = false; ui(false); log('Registro cancelado.'); },
+        onCallAnswered: function () { log('Llamada contestada.'); ui(true); setState('En llamada', 'busy'); notifyShell(true); startMeters(); },
+        onCallHangup: function () { log('Llamada terminada.'); stopMeters(); ui(false); setState('Registrado', 'ok'); notifyShell(false); },
+        onCallReceived: function () { log('Llamada entrante rechazada (no soportada en esta prueba).'); user.decline(); }
+      },
+      userAgentOptions: {
+        authorizationUsername: u,
+        authorizationPassword: p,
+        logLevel: 'warn',
+        // Sin servidores STUN: en la red local bastan los candidatos de la propia máquina.
+        sessionDescriptionHandlerFactoryOptions: { iceGatheringTimeout: 1500, peerConnectionConfiguration: { iceServers: [] } }
+      }
+    });
+
+    try {
+      await user.connect();
+      await user.register();
+      $('unreg').disabled = false;
+    } catch (e) {
+      log('Error: ' + e.message);
+      setState('Error', '');
+      $('reg').disabled = false;
+    }
+  };
+
+  $('unreg').onclick = async function () {
+    try { await user.unregister(); await user.disconnect(); } catch (e) { log('Error: ' + e.message); }
+  };
+
+  async function call(ext) {
+    ui(true);
+    log('Llamando a ' + ext + '…');
+    try {
+      await user.call('sip:' + ext + '@' + $('domain').value.trim());
+    } catch (e) {
+      log('No se pudo llamar: ' + e.message);
+      ui(false);
+    }
+  }
+  $('c600').onclick = function () { call('600'); };
+  $('c601').onclick = function () { call('601'); };
+  $('hang').onclick = async function () { try { await user.hangup(); } catch (e) { log('Error: ' + e.message); } };
+  $('mute').onclick = function () {
+    if (user.isMuted()) { user.unmute(); $('mute').textContent = 'Silenciar'; log('Micrófono activado.'); }
+    else { user.mute(); $('mute').textContent = 'Activar micrófono'; log('Micrófono silenciado.'); }
+  };
+
+  ui(false);
+  log('Listo. Escribe la contraseña y pulsa «Conectar y registrar».');
+})();
+</script>
+</body>
+</html>
