@@ -5,3 +5,5 @@ obj/
 *.csv
 plataforma/deploy/.vagrant/
 *.zip
+deploy/.vagrant/
+*.zip

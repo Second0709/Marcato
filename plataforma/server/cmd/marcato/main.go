@@ -1,11 +1,16 @@
-// Marcato - aplicación de control ARI (hito 1).
-// Se conecta a Asterisk por ARI, registra los eventos de la aplicación "marcato"
-// y contesta los canales que entran por Stasis (extensión 700).
+// Marcato - aplicación de control ARI (hito 2: un puente de audio por agente).
+//
+// Flujo de esta versión:
+//  1. El agente llama a la extensión 700 -> se crea su puente y se le conecta.
+//  2. POST /agents/{id}/dial origina una llamada de prueba y, al contestar,
+//     la añade al puente del agente.
+//  3. Al colgar la llamada, el puente (y el audio del agente) siguen activos.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -23,6 +28,7 @@ type config struct {
 	user     string
 	password string
 	app      string
+	apiAddr  string // dirección de la API local de pruebas
 }
 
 func loadConfig() (config, error) {
@@ -31,6 +37,7 @@ func loadConfig() (config, error) {
 		user:     getenv("MARCATO_ARI_USER", "marcato"),
 		password: os.Getenv("MARCATO_ARI_PASSWORD"),
 		app:      getenv("MARCATO_ARI_APP", "marcato"),
+		apiAddr:  getenv("MARCATO_API_ADDR", "127.0.0.1:8080"),
 	}
 	if c.password == "" {
 		return c, fmt.Errorf("falta la variable de entorno MARCATO_ARI_PASSWORD")
@@ -50,18 +57,19 @@ type event struct {
 	Type    string   `json:"type"`
 	Args    []string `json:"args"`
 	Channel struct {
-		ID     string `json:"id"`
-		Name   string `json:"name"`
-		State  string `json:"state"`
-		Caller struct {
-			Name   string `json:"name"`
-			Number string `json:"number"`
-		} `json:"caller"`
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		State string `json:"state"`
 	} `json:"channel"`
 }
 
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	var level slog.LevelVar
+	if os.Getenv("MARCATO_LOG_LEVEL") == "debug" {
+		level.Set(slog.LevelDebug)
+	}
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &level}))
+
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Error("configuración", "error", err)
@@ -71,13 +79,28 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	api := &http.Client{Timeout: 5 * time.Second}
+	svc := &service{log: log, ari: newARIClient(cfg), reg: newRegistry()}
 
-	// Reconexión con espera creciente (1 s hasta 30 s).
+	// API local de pruebas.
+	srv := &http.Server{Addr: cfg.apiAddr, Handler: newAPI(svc), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Info("API local escuchando", "direccion", cfg.apiAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("API local", "error", err)
+			stop()
+		}
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	// Conexión a ARI con reconexión y espera creciente (1 s hasta 30 s).
 	wait := time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
-		err := run(ctx, log, cfg, api)
+		err := run(ctx, svc, cfg)
 		if ctx.Err() != nil {
 			break
 		}
@@ -96,7 +119,7 @@ func main() {
 	log.Info("marcato detenido")
 }
 
-func run(ctx context.Context, log *slog.Logger, cfg config, api *http.Client) error {
+func run(ctx context.Context, svc *service, cfg config) error {
 	u, err := url.Parse(cfg.baseURL)
 	if err != nil {
 		return err
@@ -116,8 +139,14 @@ func run(ctx context.Context, log *slog.Logger, cfg config, api *http.Client) er
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
-	log.Info("conectado a ARI", "app", cfg.app)
 
+	// Tras una reconexión el estado previo ya no es fiable.
+	// Pendiente (hito 3): reconstruirlo desde Asterisk en lugar de descartarlo.
+	svc.reg.clear()
+	svc.log.Info("conectado a ARI", "app", cfg.app)
+
+	// Los eventos se procesan en orden, uno a uno, para evitar carreras
+	// entre, por ejemplo, StasisStart y StasisEnd de un mismo canal.
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
@@ -125,39 +154,9 @@ func run(ctx context.Context, log *slog.Logger, cfg config, api *http.Client) er
 		}
 		var ev event
 		if err := json.Unmarshal(data, &ev); err != nil {
-			log.Warn("evento ilegible", "error", err)
+			svc.log.Warn("evento ilegible", "error", err)
 			continue
 		}
-		log.Info("evento", "tipo", ev.Type, "canal", ev.Channel.ID,
-			"nombre", ev.Channel.Name, "estado", ev.Channel.State,
-			"origen", ev.Channel.Caller.Number)
-
-		if ev.Type == "StasisStart" {
-			go func(id string) {
-				if err := answer(ctx, api, cfg, id); err != nil {
-					log.Error("contestar canal", "canal", id, "error", err)
-				} else {
-					log.Info("canal contestado", "canal", id)
-				}
-			}(ev.Channel.ID)
-		}
+		svc.handleEvent(ctx, ev)
 	}
-}
-
-func answer(ctx context.Context, api *http.Client, cfg config, channelID string) error {
-	endpoint := cfg.baseURL + "/ari/channels/" + url.PathEscape(channelID) + "/answer"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.SetBasicAuth(cfg.user, cfg.password)
-	resp, err := api.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("ARI respondió %s", resp.Status)
-	}
-	return nil
 }
