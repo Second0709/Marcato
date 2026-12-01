@@ -1,1 +1,1 @@
-{"virtualbox":{"/vagrant":{"guestpath":"/vagrant","hostpath":"C:/Users/nico-/Desktop/Marcato/plataforma/deploy","disabled":false,"__vagrantfile":true}}}
+{"virtualbox":{"/vagrant":{"guestpath":"/vagrant","hostpath":"C:/Users/nico-/Desktop/Marcato/plataforma/deploy","disabled":false,"__vagrantfile":true},"/marcato":{"guestpath":"/marcato","hostpath":"C:/Users/nico-/Desktop/Marcato/plataforma","disabled":false,"__vagrantfile":true}}}

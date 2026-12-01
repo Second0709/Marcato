@@ -41,6 +41,7 @@
   <strong>2. Llamada</strong><br><br>
   <button id="c600" disabled>Llamar 600 (eco)</button>
   <button id="c601" disabled>Llamar 601 (tono 1004 Hz)</button>
+  <button id="c700" disabled>Llamar 700 (aplicación ARI)</button>
   <button id="hang" disabled>Colgar</button>
   <button id="mute" disabled>Silenciar</button>
   <div style="margin-top:8px">
@@ -79,7 +80,7 @@
     }
   }
   function ui(inCall) {
-    $('c600').disabled = $('c601').disabled = inCall || !registered;
+    $('c600').disabled = $('c601').disabled = $('c700').disabled = inCall || !registered;
     $('hang').disabled = $('mute').disabled = !inCall;
     $('mute').textContent = 'Silenciar';
   }
@@ -188,6 +189,7 @@
   }
   $('c600').onclick = function () { call('600'); };
   $('c601').onclick = function () { call('601'); };
+  $('c700').onclick = function () { call('700'); };
   $('hang').onclick = async function () { try { await user.hangup(); } catch (e) { log('Error: ' + e.message); } };
   $('mute').onclick = function () {
     if (user.isMuted()) { user.unmute(); $('mute').textContent = 'Silenciar'; log('Micrófono activado.'); }

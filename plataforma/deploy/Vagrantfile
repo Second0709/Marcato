@@ -19,5 +19,6 @@ Vagrant.configure("2") do |config|
   # Dentro de la VM, /vagrant es esta carpeta (deploy/). install.sh necesita las carpetas
   # hermanas (asterisk, certs), por eso se ejecuta desde ahí y no se copia suelto.
   config.vm.synced_folder ".", "/vagrant"
+  config.vm.synced_folder ".", "/marcato"
   config.vm.provision "shell", inline: "bash /vagrant/server/install.sh"
 end
