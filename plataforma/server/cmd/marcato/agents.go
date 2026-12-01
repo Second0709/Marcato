@@ -3,130 +3,126 @@ package main
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 )
 
 // Estados del agente (sección 8 del documento técnico).
-// Hito 2: solo se usan READY, DIALING e IN_CALL. PAUSED y WRAPUP llegan en el hito 3.
 const (
-	stateReady   = "READY"
-	stateDialing = "DIALING"
-	stateInCall  = "IN_CALL"
+	stateLoggedOut    = "LOGGED_OUT"
+	statePaused       = "PAUSED"
+	stateReady        = "READY"
+	stateDialing      = "DIALING"
+	stateInCall       = "IN_CALL"
+	stateWrapup       = "WRAPUP"
+	stateDisconnected = "DISCONNECTED"
 )
+
+// cmdError es un error que se explica al cliente con un código estable.
+type cmdError struct{ code, msg string }
+
+func (e *cmdError) Error() string { return e.msg }
+
+func cerr(code, msg string) error { return &cmdError{code: code, msg: msg} }
 
 var (
-	errNoAgent  = errors.New("el agente no tiene sesión iniciada")
-	errNoCall   = errors.New("el agente no tiene una llamada en curso")
-	errNotReady = errors.New("el agente no está en estado READY")
+	errNotLoggedIn = cerr("not_logged_in", "el agente no tiene sesión iniciada")
+	errAlreadyIn   = cerr("already_logged_in", "el agente ya tiene sesión iniciada")
+	errBadNumber   = cerr("bad_number", "número no válido: use solo dígitos, con + opcional al inicio")
+	errConfirm     = cerr("confirm_required", "hay una llamada en curso; confirme para cerrar la sesión")
+	errNoConn      = cerr("no_connection", "el agente no tiene una conexión de eventos activa")
 )
 
+func invalidState(action, state string) error {
+	return cerr("invalid_state", fmt.Sprintf("%s no está permitido en el estado %s", action, state))
+}
+
+// errorCode devuelve el código y el mensaje que verá el cliente.
+func errorCode(err error) (code, msg string) {
+	var ce *cmdError
+	if errors.As(err, &ce) {
+		return ce.code, ce.msg
+	}
+	var ae *ariError
+	if errors.As(err, &ae) {
+		return "ari_error", "Asterisk rechazó la orden"
+	}
+	return "internal", "error interno"
+}
+
+// agent es el estado en vivo de un agente con sesión de audio. Solo se toca con service.mu tomado.
 type agent struct {
-	ID        string    `json:"id"`
-	State     string    `json:"state"`
-	ChannelID string    `json:"channel_id"` // canal SIP del agente (el que entró por la extensión 700)
-	BridgeID  string    `json:"bridge_id"`
-	CallID    string    `json:"call_id,omitempty"` // canal de la llamada al cliente, si hay
-	Since     time.Time `json:"since"`
+	id        string
+	channelID string // canal SIP del agente (el que entró por la extensión 700)
+	bridgeID  string
+	callID    string // canal de la llamada al cliente, si hay
+
+	state  string // estado lógico (nunca DISCONNECTED)
+	reason string // motivo de pausa
+	since  time.Time
+
+	connected  bool // hay una conexión de eventos activa
+	discSince  time.Time
+	graceTimer *time.Timer
+	graceGen   uint64
+
+	dialedAt   time.Time
+	answeredAt time.Time
+	ringing    bool
+	hangupBy   string // "agent" cuando el agente ordenó colgar
+	suggested  string // disposición propuesta en WRAPUP
+	last       *lastCall
+
+	// Entrada abierta del registro de estados (estado efectivo).
+	logState  string
+	logReason string
+	logSince  time.Time
 }
 
-func (a *agent) setState(s string) {
-	a.State = s
-	a.Since = time.Now().UTC()
+// lastCall resume la última llamada mientras el agente está en WRAPUP.
+type lastCall struct {
+	EndedBy   string `json:"ended_by"`
+	Cause     int    `json:"cause"`
+	Answered  bool   `json:"answered"`
+	DurationS int    `json:"duration_s"`
 }
 
-// registry guarda el estado en vivo de los agentes. En fases posteriores pasa a Redis.
-type registry struct {
-	mu sync.Mutex
-	m  map[string]*agent
-}
-
-func newRegistry() *registry {
-	return &registry{m: map[string]*agent{}}
-}
-
-func (r *registry) put(a agent) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.m[a.ID] = &a
-}
-
-func (r *registry) get(id string) (agent, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a, ok := r.m[id]
-	if !ok {
-		return agent{}, false
+// effective es el estado que ve el cliente: DISCONNECTED si no hay conexión de eventos.
+func (a *agent) effective() string {
+	if !a.connected {
+		return stateDisconnected
 	}
-	return *a, true
+	return a.state
 }
 
-func (r *registry) remove(id string) (agent, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a, ok := r.m[id]
-	if !ok {
-		return agent{}, false
-	}
-	delete(r.m, id)
-	return *a, true
+type agentView struct {
+	ID                   string    `json:"id"`
+	State                string    `json:"state"`
+	PrevState            string    `json:"prev_state,omitempty"` // solo en DISCONNECTED: el estado lógico real
+	Reason               string    `json:"reason,omitempty"`
+	Since                time.Time `json:"since"`
+	CallID               string    `json:"call_id,omitempty"`
+	SuggestedDisposition string    `json:"suggested_disposition,omitempty"`
+	LastCall             *lastCall `json:"last_call,omitempty"`
 }
 
-// update aplica f al agente si existe y devuelve una copia del resultado.
-func (r *registry) update(id string, f func(*agent)) (agent, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a, ok := r.m[id]
-	if !ok {
-		return agent{}, false
+func (a *agent) view() agentView {
+	v := agentView{ID: a.id, State: a.state, Reason: a.reason, Since: a.since, CallID: a.callID}
+	if a.state == stateWrapup {
+		v.SuggestedDisposition = a.suggested
+		v.LastCall = a.last
 	}
-	f(a)
-	return *a, true
+	if !a.connected {
+		v.State, v.PrevState, v.Since = stateDisconnected, a.state, a.discSince
+	}
+	return v
 }
 
-// reserve comprueba READY y pasa a DIALING de forma atómica (evita doble marcación).
-func (r *registry) reserve(id, callID string) (agent, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a, ok := r.m[id]
-	if !ok {
-		return agent{}, errNoAgent
-	}
-	if a.State != stateReady {
-		return agent{}, fmt.Errorf("%w (estado actual: %s)", errNotReady, a.State)
-	}
-	a.CallID = callID
-	a.setState(stateDialing)
-	return *a, nil
-}
-
-// owner busca a qué agente pertenece un canal y en qué papel ("agent" o "call").
-func (r *registry) owner(channelID string) (agent, string, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, a := range r.m {
-		if a.ChannelID == channelID {
-			return *a, "agent", true
-		}
-		if a.CallID != "" && a.CallID == channelID {
-			return *a, "call", true
-		}
-	}
-	return agent{}, "", false
-}
-
-func (r *registry) snapshot() []agent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]agent, 0, len(r.m))
-	for _, a := range r.m {
-		out = append(out, *a)
-	}
-	return out
-}
-
-func (r *registry) clear() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.m = map[string]*agent{}
+// stateLogEntry es una fila futura de agent_state_log (sección 7.3): estado y duración.
+type stateLogEntry struct {
+	Agent    string
+	State    string
+	Reason   string
+	Start    time.Time
+	End      time.Time
+	Duration time.Duration
 }

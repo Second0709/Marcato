@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marcato – prueba del canal de eventos</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; max-width: 760px; color: #1a1a1a; background: #fff; }
+  @media (prefers-color-scheme: dark) { body { color: #e6e6e6; background: #1b1b1b; } input, button, pre { background: #2a2a2a; color: #e6e6e6; border-color: #555; } }
+  fieldset { margin: 0 0 12px; border: 1px solid #8886; border-radius: 6px; }
+  input, button { font: inherit; padding: 4px 8px; margin: 2px; border: 1px solid #8886; border-radius: 4px; }
+  button { cursor: pointer; }
+  #state { font-size: 22px; font-weight: 600; }
+  pre { height: 320px; overflow: auto; border: 1px solid #8886; border-radius: 6px; padding: 8px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h2>Marcato – prueba del canal de eventos</h2>
+<p>Estado: <span id="state">sin conexión</span> <span id="detail"></span></p>
+
+<fieldset><legend>1. Sesión</legend>
+  Agente <input id="agent" size="8" value="1001">
+  Clave <input id="pw" type="password" size="14" autocomplete="off">
+  <button id="connect">Conectar</button>
+</fieldset>
+
+<fieldset><legend>2. Acciones</legend>
+  <button data-cmd="agent.login">Login</button>
+  <button data-cmd="agent.resume">Resume</button>
+  Motivo <input id="reason" size="10" value="descanso"><button data-cmd="agent.pause">Pausar</button>
+  Número <input id="number" size="8" value="601"><button data-cmd="agent.dial_requested">Marcar</button>
+  <button data-cmd="agent.hangup">Colgar</button>
+  Disp. <input id="code" size="6" value="SALE"><button data-cmd="agent.disposition">Enviar disposición</button>
+  <button data-cmd="agent.logout">Logout</button>
+</fieldset>
+
+<p>Tras «Login», llame a la extensión <b id="ext">700</b> desde el softphone (softphone.html) en los 30 s siguientes.</p>
+<pre id="log"></pre>
+
+<script>
+"use strict";
+let ws = null, n = 0, ext = "700";
+const $ = id => document.getElementById(id);
+const log = (dir, obj) => {
+  const el = $("log");
+  el.textContent += new Date().toLocaleTimeString() + " " + dir + " " + JSON.stringify(obj) + "\n";
+  el.scrollTop = el.scrollHeight;
+};
+function show(a) {
+  $("state").textContent = a.state;
+  $("detail").textContent = [a.prev_state && "(era " + a.prev_state + ")", a.reason && "motivo: " + a.reason,
+    a.suggested_disposition && "sugerida: " + a.suggested_disposition].filter(Boolean).join("  ");
+}
+function send(type, payload) {
+  if (!ws || ws.readyState !== 1) { log("!", "sin conexión"); return; }
+  const msg = { id: "c-" + Date.now() + "-" + (++n), type, payload };
+  log("→", msg);
+  ws.send(JSON.stringify(msg));
+  return msg;
+}
+$("connect").onclick = async () => {
+  let r;
+  try {
+    r = await fetch("/sessions", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent: $("agent").value, password: $("pw").value }) });
+  } catch (e) { log("!", "no se pudo contactar al servidor"); return; }
+  const body = await r.json();
+  if (!r.ok) { log("!", body); return; }
+  open_(body.token);
+};
+function open_(token) {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => ws.send(JSON.stringify({ type: "session.hello", payload: { token } }));
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    log("←", m);
+    if (m.type === "session.snapshot") { ext = m.payload.extension; $("ext").textContent = ext; show(m.payload.agent); }
+    if (m.type === "agent.state_changed") show(m.payload.agent);
+    if (m.type === "ack" && !m.ok && m.error.code === "confirm_required" && confirm(m.error.message)) {
+      send("agent.logout", { confirm: true });
+    }
+  };
+  ws.onclose = e => { log("!", "conexión cerrada (" + e.code + ")"); $("state").textContent = "sin conexión"; };
+}
+document.querySelectorAll("[data-cmd]").forEach(b => b.onclick = () => {
+  const c = b.dataset.cmd;
+  const p = { "agent.pause": () => ({ reason: $("reason").value }),
+              "agent.dial_requested": () => ({ number: $("number").value }),
+              "agent.disposition": () => ({ code: $("code").value, next: "ready" }) }[c];
+  send(c, p ? p() : {});
+});
+</script>
+</body>
+</html>

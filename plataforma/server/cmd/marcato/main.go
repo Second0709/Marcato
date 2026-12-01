@@ -1,10 +1,11 @@
-// Marcato - aplicación de control ARI (hito 2: un puente de audio por agente).
+// Marcato - aplicación de control ARI (hito 3: estados del agente y canal de eventos).
 //
 // Flujo de esta versión:
-//  1. El agente llama a la extensión 700 -> se crea su puente y se le conecta.
-//  2. POST /agents/{id}/dial origina una llamada de prueba y, al contestar,
-//     la añade al puente del agente.
-//  3. Al colgar la llamada, el puente (y el audio del agente) siguen activos.
+//  1. El agente se autentica (POST /sessions) y abre el canal de eventos (GET /ws).
+//  2. agent.login le abre una ventana para llamar a la extensión de audio (700);
+//     al entrar se crea su puente y pasa a PAUSED.
+//  3. resume/pause/dial/hangup/disposition mueven la máquina de estados (sección 8).
+//  4. Cada cambio se emite como evento y se registra con su duración.
 package main
 
 import (
@@ -17,6 +18,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,7 +31,9 @@ type config struct {
 	user     string
 	password string
 	app      string
-	apiAddr  string // dirección de la API local de pruebas
+	apiAddr  string // dirección de la API HTTP/WebSocket
+	creds    map[string]string
+	svc      svcConfig
 }
 
 func loadConfig() (config, error) {
@@ -42,7 +47,37 @@ func loadConfig() (config, error) {
 	if c.password == "" {
 		return c, fmt.Errorf("falta la variable de entorno MARCATO_ARI_PASSWORD")
 	}
+	creds, err := parseCreds(os.Getenv("MARCATO_AGENTS"))
+	if err != nil {
+		return c, err
+	}
+	c.creds = creds
+	c.svc = defaultSvcConfig()
+	if v := os.Getenv("MARCATO_GRACE_SECONDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 600 {
+			return c, fmt.Errorf("MARCATO_GRACE_SECONDS debe ser un entero entre 1 y 600")
+		}
+		c.svc.grace = time.Duration(n) * time.Second
+	}
 	return c, nil
+}
+
+// parseCreds lee MARCATO_AGENTS con el formato "1001=clave1,1002=clave2".
+// Es provisional: las claves no pueden contener comas. Luego vendrá PostgreSQL con hash.
+func parseCreds(v string) (map[string]string, error) {
+	out := map[string]string{}
+	if strings.TrimSpace(v) == "" {
+		return nil, fmt.Errorf("falta la variable de entorno MARCATO_AGENTS (formato 1001=clave,1002=clave)")
+	}
+	for _, part := range strings.Split(v, ",") {
+		id, pw, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || !agentIDRe.MatchString(id) || len(pw) < 8 {
+			return nil, fmt.Errorf("MARCATO_AGENTS: cada entrada debe ser id=clave, con id alfanumérico y clave de 8 caracteres o más")
+		}
+		out[id] = pw
+	}
+	return out, nil
 }
 
 func getenv(key, def string) string {
@@ -61,6 +96,8 @@ type event struct {
 		Name  string `json:"name"`
 		State string `json:"state"`
 	} `json:"channel"`
+	Cause    int    `json:"cause"` // en ChannelDestroyed: causa de colgado Q.850
+	CauseTxt string `json:"cause_txt"`
 }
 
 func main() {
@@ -79,14 +116,28 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	svc := &service{log: log, ari: newARIClient(cfg), reg: newRegistry()}
+	svc := newService(log, newARIClient(cfg), cfg.svc, cfg.creds)
 
-	// API local de pruebas.
+	// Limpieza periódica de sesiones caducadas.
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				svc.sweep()
+			}
+		}
+	}()
+
+	// API HTTP y canal de eventos.
 	srv := &http.Server{Addr: cfg.apiAddr, Handler: newAPI(svc), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
-		log.Info("API local escuchando", "direccion", cfg.apiAddr)
+		log.Info("API escuchando", "direccion", cfg.apiAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("API local", "error", err)
+			log.Error("API", "error", err)
 			stop()
 		}
 	}()
@@ -140,9 +191,9 @@ func run(ctx context.Context, svc *service, cfg config) error {
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 
-	// Tras una reconexión el estado previo ya no es fiable.
-	// Pendiente (hito 3): reconstruirlo desde Asterisk en lugar de descartarlo.
-	svc.reg.clear()
+	// Tras una reconexión el estado previo ya no es fiable. Se descarta y se avisa
+	// a los clientes. Pendiente: reconstruirlo desde Asterisk (sección 11.2).
+	svc.resetAgents("ari_reconnected")
 	svc.log.Info("conectado a ARI", "app", cfg.app)
 
 	// Los eventos se procesan en orden, uno a uno, para evitar carreras
