@@ -1,0 +1,106 @@
+# Servicio de Marcato (Go)
+
+Aplicación de control ARI: estados del agente, canal de eventos para el cliente y, desde el hito 4,
+usuarios con clave en hash e historial en PostgreSQL.
+
+## Requisitos
+
+- Go 1.24 o superior (`deploy/server/install-go.sh` lo instala en la VM).
+- PostgreSQL (`deploy/server/install-postgres.sh` lo instala y crea la base `marcato`).
+- Asterisk con la aplicación ARI `marcato`, como en los hitos anteriores.
+
+## Primera vez en la VM
+
+```
+vagrant ssh -c "sudo bash /vagrant/server/install-postgres.sh"
+vagrant ssh
+cd /marcato/server
+go build -o ~/marcato-server ./cmd/marcato
+```
+
+Variables de entorno (las claves se leen del archivo de secretos sin mostrarse en pantalla):
+
+```
+export MARCATO_DATABASE_URL='postgres://marcato@127.0.0.1:5432/marcato?sslmode=disable'
+export PGPASSWORD="$(sudo grep '^DB_PASSWORD=' /root/marcato-secrets.txt | cut -d= -f2-)"
+export MARCATO_ARI_PASSWORD="$(sudo grep '^ARI_PASSWORD=' /root/marcato-secrets.txt | cut -d= -f2-)"
+```
+
+Crear un usuario. El id debe coincidir con el usuario SIP del agente (p. ej. `1001`) y la clave del
+inicio de sesión de Marcato es distinta de la clave SIP:
+
+```
+read -rs -p "Clave del agente (mínimo 8 caracteres): " PW; echo
+printf %s "$PW" | ~/marcato-server user add 1001 --password-stdin --name "Agente 1001"; unset PW
+```
+
+Arrancar el servicio:
+
+```
+~/marcato-server
+```
+
+Las migraciones se aplican solas al arrancar.
+
+## Variables de entorno
+
+| Variable | Para qué | Por defecto |
+|---|---|---|
+| `MARCATO_DATABASE_URL` | Conexión a PostgreSQL, sin la clave | obligatoria |
+| `PGPASSWORD` | Clave de PostgreSQL | |
+| `MARCATO_ARI_PASSWORD` | Clave de ARI | obligatoria |
+| `MARCATO_ARI_URL`, `MARCATO_ARI_USER`, `MARCATO_ARI_APP` | ARI | `http://127.0.0.1:8088`, `marcato`, `marcato` |
+| `MARCATO_API_ADDR` | Dirección de la API HTTP y WebSocket | `127.0.0.1:8080` |
+| `MARCATO_GRACE_SECONDS` | Periodo de gracia en DISCONNECTED | 30 |
+| `MARCATO_LOG_LEVEL` | `debug` para más detalle | |
+
+**Cambio incompatible:** `MARCATO_AGENTS` ya no se usa (las claves en texto plano desaparecen). Si sigue
+definida, el servicio lo avisa en el log y la ignora.
+
+## Usuarios
+
+```
+marcato user add <id> [--name "Nombre"] [--role agent|supervisor|admin] --password-stdin
+marcato user passwd <id> --password-stdin
+marcato user disable <id>
+marcato user enable <id>
+```
+
+La clave se lee de la entrada estándar y no se acepta como argumento (quedaría en el historial y en la
+lista de procesos). Si la entrada es un terminal, el comando se niega, porque la clave se vería al teclearla.
+Las claves se guardan con PBKDF2-HMAC-SHA256 (600 000 iteraciones, sal propia por clave).
+
+## Qué se guarda (migración `0001_init.sql`)
+
+- `users`: usuarios, rol, activo y hash de la clave.
+- `agent_sessions`: una fila por sesión de audio (del login a LOGGED_OUT), con motivo de cierre y dirección de origen.
+- `agent_state_log`: cada estado terminado con su duración, enlazado a su sesión.
+- `dispositions`: la disposición enviada al cerrar un WRAPUP, con el resumen de la llamada y la que sugirió el sistema.
+  Es provisional: se integrará con `calls` y `notes` cuando existan contactos y campañas.
+
+Las escrituras van por una cola en memoria (4096 registros) que las guarda en orden y reintenta tres veces,
+de modo que una base lenta o caída no frena las llamadas. `GET /healthz` devuelve 503 si no hay base.
+
+## Pruebas
+
+```
+go test ./...
+```
+
+Las pruebas de PostgreSQL se omiten si no hay base disponible. Para ejecutarlas, apunta a una base en la que
+puedas crear esquemas (cada prueba usa uno propio y lo borra):
+
+```
+MARCATO_TEST_DATABASE_URL='postgres://usuario:clave@127.0.0.1:5432/base?sslmode=disable' go test ./...
+```
+
+## Límites conocidos
+
+- Si el servicio se detiene de golpe, el estado en curso de cada agente no llega al historial (solo los estados terminados).
+  Al arrancar, las sesiones que quedaron abiertas se cierran con el motivo `service_restart`.
+- Si la base está caída más tiempo del que aguanta la cola, los registros nuevos se descartan y se avisa en el log.
+- Si la base cae justo al abrir la sesión de un agente, la apertura se recuerda y se reintenta con el siguiente registro de esa sesión; si la base vuelve, el historial posterior sí se guarda. Los estados que terminaron mientras la base estaba caída se pierden.
+- Los roles se guardan pero aún no se aplican: cualquier usuario activo puede iniciar sesión como agente.
+- Pendiente de los hitos siguientes: TLS en la API, Redis (bloqueos de contactos), reconstrucción del estado desde
+  Asterisk al reconectar a ARI y revocación de sesiones.
+- `go.sum` se generó sin acceso a la base de sumas de Go: la primera descarga en tu equipo la verifica.

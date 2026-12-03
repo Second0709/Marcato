@@ -75,6 +75,8 @@ const (
 
 type recOp struct {
 	what    string
+	session string      // sesión a la que pertenece el registro (para reabrirla si su apertura falló)
+	open    *sessionRec // si es la apertura de una sesión, para recordarla si falla
 	run     func(ctx context.Context, st Store) error
 	barrier chan struct{}
 }
@@ -93,26 +95,30 @@ type recorder struct {
 	q       chan recOp
 	done    chan struct{}
 	dropped atomic.Uint64
+
+	// pending guarda las sesiones cuya apertura falló (base caída). Solo la toca la goroutine
+	// del bucle, así que no necesita cerrojo.
+	pending map[string]sessionRec
 }
 
 func newRecorder(log *slog.Logger, st Store) *recorder {
 	r := &recorder{st: st, log: log, retryWait: 500 * time.Millisecond,
-		q: make(chan recOp, recQueueSize), done: make(chan struct{})}
+		q: make(chan recOp, recQueueSize), done: make(chan struct{}), pending: map[string]sessionRec{}}
 	go r.loop()
 	return r
 }
 
-func (r *recorder) enqueue(what string, run func(context.Context, Store) error) {
+func (r *recorder) enqueue(op recOp) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.closed {
 		return
 	}
 	select {
-	case r.q <- recOp{what: what, run: run}:
+	case r.q <- op:
 	default:
 		n := r.dropped.Add(1)
-		r.log.Error("cola del historial llena; se descarta un registro", "registro", what, "descartados", n)
+		r.log.Error("cola del historial llena; se descarta un registro", "registro", op.what, "descartados", n)
 	}
 }
 
@@ -127,11 +133,26 @@ func (r *recorder) loop() {
 	}
 }
 
+// run ejecuta un registro. Si su sesión no pudo abrirse antes, la reabre primero: así una caída
+// de la base justo al iniciar sesión no deja sin historial a toda la sesión.
+func (r *recorder) run(ctx context.Context, op recOp) error {
+	if rec, ok := r.pending[op.session]; ok && op.session != "" {
+		err := r.st.OpenSession(ctx, rec)
+		if err != nil && !errors.Is(err, errPermanent) {
+			return err // la base sigue sin responder: se reintentará
+		}
+		// Abierta, o la base la rechaza de forma definitiva (p. ej. ya existía porque la apertura
+		// anterior sí llegó a confirmarse): en ambos casos ya no hay nada pendiente.
+		delete(r.pending, op.session)
+	}
+	return op.run(ctx, r.st)
+}
+
 func (r *recorder) exec(op recOp) {
 	var err error
 	for attempt := 1; attempt <= recMaxAttempts; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err = op.run(ctx, r.st)
+		err = r.run(ctx, op)
 		cancel()
 		if err == nil || errors.Is(err, errPermanent) {
 			break
@@ -141,6 +162,9 @@ func (r *recorder) exec(op recOp) {
 		}
 	}
 	if err != nil {
+		if op.open != nil && !errors.Is(err, errPermanent) {
+			r.pending[op.open.ID] = *op.open // se reabrirá con el siguiente registro de esa sesión
+		}
 		r.log.Error("no se pudo guardar en la base de datos", "registro", op.what, "error", err)
 	}
 }
@@ -185,23 +209,27 @@ func (r *recorder) close(ctx context.Context) error {
 }
 
 func (r *recorder) openSession(s sessionRec) {
-	r.enqueue("sesión de agente", func(ctx context.Context, st Store) error { return st.OpenSession(ctx, s) })
+	r.enqueue(recOp{what: "sesión de agente", open: &s,
+		run: func(ctx context.Context, st Store) error { return st.OpenSession(ctx, s) }})
 }
 
 func (r *recorder) closeSession(id string, end time.Time, reason string) {
 	if id == "" {
 		return
 	}
-	r.enqueue("cierre de sesión", func(ctx context.Context, st Store) error { return st.CloseSession(ctx, id, end, reason) })
+	r.enqueue(recOp{what: "cierre de sesión", session: id,
+		run: func(ctx context.Context, st Store) error { return st.CloseSession(ctx, id, end, reason) }})
 }
 
 func (r *recorder) stateLog(e stateLogEntry) {
 	if e.SessionID == "" {
 		return
 	}
-	r.enqueue("estado del agente", func(ctx context.Context, st Store) error { return st.AppendState(ctx, e) })
+	r.enqueue(recOp{what: "estado del agente", session: e.SessionID,
+		run: func(ctx context.Context, st Store) error { return st.AppendState(ctx, e) }})
 }
 
 func (r *recorder) disposition(d dispositionRec) {
-	r.enqueue("disposición", func(ctx context.Context, st Store) error { return st.SaveDisposition(ctx, d) })
+	r.enqueue(recOp{what: "disposición", session: d.SessionID,
+		run: func(ctx context.Context, st Store) error { return st.SaveDisposition(ctx, d) }})
 }

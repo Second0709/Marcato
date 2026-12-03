@@ -162,12 +162,79 @@ func TestRecorderUnFalloNoBloqueaLosSiguientes(t *testing.T) {
 	}
 }
 
+func TestRecorderReabreLaSesionCuyaAperturaFallo(t *testing.T) {
+	st := newMemStore(t, map[string]string{"1001": "clave-de-1001"})
+	st.failNext = recMaxAttempts // la apertura agota sus reintentos: la base "estaba caída"
+	r := testRecorder(t, st)
+	now := time.Now().UTC()
+	r.openSession(sessionRec{ID: "s1", Username: "1001", Origin: "10.0.0.5", Start: now})
+	// La base ya volvió cuando llegan los registros siguientes de esa sesión.
+	r.stateLog(stateLogEntry{SessionID: "s1", Agent: "1001", State: statePaused, Reason: "login", Start: now, End: now, Duration: time.Second})
+	r.disposition(dispositionRec{SessionID: "s1", Username: "1001", Code: "SALE", Next: "ready", At: now})
+	r.closeSession("s1", now, "logout")
+	if err := r.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	sess := st.sessions["s1"]
+	st.mu.Unlock()
+	if sess == nil || sess.Origin != "10.0.0.5" {
+		t.Fatalf("la sesión no se reabrió con sus datos originales: %+v", sess)
+	}
+	states, disps, closed := st.snapshot()
+	if len(states) != 1 || len(disps) != 1 || closed["s1"] != "logout" {
+		t.Fatalf("estados=%d disposiciones=%d cierre=%q", len(states), len(disps), closed["s1"])
+	}
+}
+
+func TestRecorderSigueReintentandoMientrasLaBaseNoVuelve(t *testing.T) {
+	st := newMemStore(t, map[string]string{"1001": "clave-de-1001"})
+	st.failNext = 2*recMaxAttempts + 1 // la apertura y el primer estado fallan del todo
+	r := testRecorder(t, st)
+	now := time.Now().UTC()
+	r.openSession(sessionRec{ID: "s1", Username: "1001", Start: now})
+	for i := 0; i < 3; i++ {
+		r.stateLog(stateLogEntry{SessionID: "s1", Agent: "1001", State: stateReady, Start: now, End: now, Duration: time.Duration(i) * time.Millisecond})
+	}
+	if err := r.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	states, _, _ := st.snapshot()
+	if len(states) != 2 { // el primero se perdió con la base caída; los dos siguientes sí se guardan
+		t.Fatalf("estados guardados: %d (esperaba 2)", len(states))
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sessions["s1"] == nil {
+		t.Fatal("la sesión debía haberse reabierto")
+	}
+}
+
+func TestRecorderNoReabreSesionesRechazadasParaSiempre(t *testing.T) {
+	st := newMemStore(t, nil) // el usuario no existe: la base rechaza la sesión de forma permanente
+	r := testRecorder(t, st)
+	now := time.Now().UTC()
+	r.openSession(sessionRec{ID: "s1", Username: "nadie", Start: now})
+	r.stateLog(stateLogEntry{SessionID: "s1", Agent: "nadie", State: stateReady, Start: now, End: now})
+	if err := r.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(r.pending) != 0 {
+		t.Fatalf("no debía quedar nada pendiente: %v", r.pending)
+	}
+	if st.calls != 2 { // un intento de abrir y un intento del estado; sin reintentos ni reaperturas
+		t.Fatalf("intentos: %d (esperaba 2)", st.calls)
+	}
+}
+
 func TestRecorderColaLlenaDescartaYAvisa(t *testing.T) {
 	st := newMemStore(t, nil)
-	r := &recorder{st: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), q: make(chan recOp, 2), done: make(chan struct{})}
+	r := &recorder{st: st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), q: make(chan recOp, 2), done: make(chan struct{}), pending: map[string]sessionRec{}}
 	// Sin goroutine lectora: la cola se llena y el tercer registro se descarta sin bloquear.
 	for i := 0; i < 3; i++ {
-		r.enqueue("x", func(context.Context, Store) error { return nil })
+		r.enqueue(recOp{what: "x", run: func(context.Context, Store) error { return nil }})
 	}
 	if r.dropped.Load() != 1 {
 		t.Fatalf("descartados: %d, esperaba 1", r.dropped.Load())

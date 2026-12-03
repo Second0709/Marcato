@@ -283,6 +283,60 @@ func TestPGSesionesHuerfanas(t *testing.T) {
 	}
 }
 
+// flakyPG hace fallar las primeras aperturas de sesión, como si la base hubiera estado caída.
+type flakyPG struct {
+	*pgStore
+	failOpens int
+}
+
+func (f *flakyPG) OpenSession(ctx context.Context, s sessionRec) error {
+	if f.failOpens > 0 {
+		f.failOpens--
+		return errors.New("conexión rechazada (simulada)")
+	}
+	return f.pgStore.OpenSession(ctx, s)
+}
+
+// Si la base cae justo al abrir la sesión, el historial de esa sesión se recupera cuando vuelve.
+func TestPGSesionCuyaAperturaFalloSeReabre(t *testing.T) {
+	st, _ := pgTest(t)
+	pgUser(t, st, "1001")
+	r := testRecorder(t, &flakyPG{pgStore: st, failOpens: recMaxAttempts})
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	sid := newUUID()
+	r.openSession(sessionRec{ID: sid, Username: "1001", Origin: "10.0.0.9", Start: now})
+	r.stateLog(stateLogEntry{SessionID: sid, Agent: "1001", State: statePaused, Reason: "login", Start: now, End: now.Add(time.Second), Duration: time.Second})
+	r.closeSession(sid, now.Add(time.Minute), "logout")
+	if err := r.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var origin, reason string
+	if err := st.db.QueryRow(`SELECT origin_addr, end_reason FROM agent_sessions WHERE id = $1`, sid).Scan(&origin, &reason); err != nil {
+		t.Fatalf("la sesión no quedó en la base: %v", err)
+	}
+	if origin != "10.0.0.9" || reason != "logout" {
+		t.Fatalf("sesión: %q %q", origin, reason)
+	}
+	if n := count(t, st, `SELECT count(*) FROM agent_state_log WHERE session_id = $1`, sid); n != 1 {
+		t.Fatalf("estados: %d", n)
+	}
+}
+
+// Abrir dos veces la misma sesión (p. ej. una apertura que sí se confirmó pero cuya respuesta se perdió)
+// es un error permanente, no un fallo que haya que reintentar.
+func TestPGAperturaDuplicadaEsPermanente(t *testing.T) {
+	st, _ := pgTest(t)
+	pgUser(t, st, "1001")
+	sid := newUUID()
+	rec := sessionRec{ID: sid, Username: "1001", Start: time.Now().UTC()}
+	if err := st.OpenSession(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.OpenSession(context.Background(), rec); !errors.Is(err, errPermanent) {
+		t.Fatalf("segunda apertura: %v", err)
+	}
+}
+
 // El servicio completo contra PostgreSQL real: inicio de sesión con hash, estados, disposición y cierre.
 func TestPGServicioDeExtremoAExtremo(t *testing.T) {
 	st, _ := pgTest(t)
