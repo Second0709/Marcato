@@ -55,13 +55,19 @@ func testCfg() svcConfig {
 }
 
 func newTestService(t *testing.T) (*service, *fakeARI) {
+	s, f, _ := newTestServiceWithStore(t)
+	return s, f
+}
+
+func newTestServiceWithStore(t *testing.T) (*service, *fakeARI, *memStore) {
 	f := newFakeARI(t)
 	cfg := config{baseURL: f.srv.URL, user: "marcato", password: "x", app: "marcato"}
-	creds := map[string]string{"1001": "clave-de-1001", "1002": "clave-de-1002"}
+	st := newMemStore(t, map[string]string{"1001": "clave-de-1001", "1002": "clave-de-1002"})
 	tw := &testWriter{t: t}
 	t.Cleanup(tw.stop)
-	s := newService(slog.New(slog.NewTextHandler(tw, nil)), newARIClient(cfg), testCfg(), creds)
-	return s, f
+	s := newService(slog.New(slog.NewTextHandler(tw, nil)), newARIClient(cfg), testCfg(), st)
+	s.rec.retryWait = time.Millisecond
+	return s, f, st
 }
 
 // testWriter lleva el log del servicio a t.Log, pero deja de hacerlo al terminar la prueba:
@@ -775,22 +781,30 @@ func TestResetAgentesAvisaAlCliente(t *testing.T) {
 
 func TestCredenciales(t *testing.T) {
 	s, _ := newTestService(t)
-	if !s.checkPassword("1001", "clave-de-1001") {
-		t.Fatal("clave correcta rechazada")
+	ctx := context.Background()
+	ok, err := s.checkPassword(ctx, "1001", "clave-de-1001")
+	if err != nil || !ok {
+		t.Fatalf("clave correcta rechazada: ok=%v err=%v", ok, err)
 	}
-	for _, c := range [][2]string{{"1001", "otra"}, {"1001", ""}, {"9999", "clave-de-1001"}, {"", ""}} {
-		if s.checkPassword(c[0], c[1]) {
-			t.Fatalf("%q aceptada", c)
+	for _, c := range [][2]string{{"1001", "otra"}, {"1001", ""}, {"9999", "clave-de-1001"}, {"", ""}, {"1001", strings.Repeat("x", maxPasswordLen+1)}, {"1001'; --", "x"}} {
+		if ok, err := s.checkPassword(ctx, c[0], c[1]); ok || err != nil {
+			t.Fatalf("%q: ok=%v err=%v (debía rechazarse sin error)", c, ok, err)
 		}
 	}
-	if _, err := parseCreds(""); err == nil {
-		t.Fatal("sin credenciales debía fallar")
+}
+
+func TestCredencialesUsuarioInactivoYErrorDeBase(t *testing.T) {
+	s, _, st := newTestServiceWithStore(t)
+	ctx := context.Background()
+	if err := st.SetActive(ctx, "1001", false); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := parseCreds("1001=corta"); err == nil {
-		t.Fatal("clave corta debía fallar")
+	if ok, err := s.checkPassword(ctx, "1001", "clave-de-1001"); ok || err != nil {
+		t.Fatalf("usuario inactivo: ok=%v err=%v", ok, err)
 	}
-	if m, err := parseCreds("1001=clave-larga-1, 1002=clave-larga-2"); err != nil || len(m) != 2 {
-		t.Fatalf("parseCreds: %v %v", m, err)
+	st.credErr = errors.New("base caída")
+	if ok, err := s.checkPassword(ctx, "1002", "clave-de-1002"); ok || err == nil {
+		t.Fatalf("con la base caída debía devolver error, no un rechazo de clave: ok=%v err=%v", ok, err)
 	}
 }
 

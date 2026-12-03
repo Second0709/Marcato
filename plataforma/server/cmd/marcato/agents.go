@@ -55,6 +55,7 @@ type agent struct {
 	channelID string // canal SIP del agente (el que entró por la extensión 700)
 	bridgeID  string
 	callID    string // canal de la llamada al cliente, si hay
+	sessionID string // fila de agent_sessions (UUID) de esta sesión de audio
 
 	state  string // estado lógico (nunca DISCONNECTED)
 	reason string // motivo de pausa
@@ -119,10 +120,11 @@ func (a *agent) view() agentView {
 
 // stateLogEntry es una fila futura de agent_state_log (sección 7.3): estado y duración.
 type stateLogEntry struct {
-	Agent    string
-	State    string
-	Reason   string
-	Start    time.Time
-	End      time.Time
-	Duration time.Duration
+	SessionID string
+	Agent     string
+	State     string
+	Reason    string
+	Start     time.Time
+	End       time.Time
+	Duration  time.Duration
 }

@@ -53,9 +53,11 @@ type service struct {
 	log   *slog.Logger
 	ari   *ariClient
 	cfg   svcConfig
-	creds map[string]string // agente -> contraseña (provisional; luego PostgreSQL con hash)
+	store Store     // usuarios (con hash) e historial
+	rec   *recorder // cola asíncrona hacia store; nunca bloquea al servicio
 
-	// onStateLog recibe cada estado terminado con su duración (futuro agent_state_log).
+	// onStateLog recibe cada estado terminado con su duración. Por defecto lo anota en el log
+	// y lo encola hacia agent_state_log.
 	onStateLog func(stateLogEntry)
 
 	mu       sync.Mutex
@@ -65,9 +67,9 @@ type service struct {
 	fails    map[string][]time.Time
 }
 
-func newService(log *slog.Logger, ari *ariClient, cfg svcConfig, creds map[string]string) *service {
+func newService(log *slog.Logger, ari *ariClient, cfg svcConfig, store Store) *service {
 	s := &service{
-		log: log, ari: ari, cfg: cfg, creds: creds,
+		log: log, ari: ari, cfg: cfg, store: store, rec: newRecorder(log, store),
 		agents:   map[string]*agent{},
 		sessions: map[string]*session{},
 		byAgent:  map[string]*session{},
@@ -75,8 +77,17 @@ func newService(log *slog.Logger, ari *ariClient, cfg svcConfig, creds map[strin
 	}
 	s.onStateLog = func(e stateLogEntry) {
 		log.Info("estado terminado", "agente", e.Agent, "estado", e.State, "motivo", e.Reason, "duracion", e.Duration.Round(time.Millisecond))
+		s.rec.stateLog(e)
 	}
 	return s
+}
+
+// closeStore vacía la cola del historial (hasta que venza ctx) y cierra la base de datos.
+func (s *service) closeStore(ctx context.Context) {
+	if err := s.rec.close(ctx); err != nil {
+		s.log.Error("no se vació la cola del historial antes de cerrar", "error", err)
+	}
+	_ = s.store.Close()
 }
 
 // ariCtx da un plazo propio a las órdenes ARI, aunque la conexión del cliente se caiga a mitad.
@@ -93,7 +104,7 @@ func (s *service) recordLocked(a *agent, at time.Time) {
 		return
 	}
 	if a.logState != "" {
-		s.onStateLog(stateLogEntry{Agent: a.id, State: a.logState, Reason: a.logReason, Start: a.logSince, End: at, Duration: at.Sub(a.logSince)})
+		s.onStateLog(stateLogEntry{SessionID: a.sessionID, Agent: a.id, State: a.logState, Reason: a.logReason, Start: a.logSince, End: at, Duration: at.Sub(a.logSince)})
 	}
 	reason := a.reason
 	if eff == stateDisconnected {
@@ -123,8 +134,9 @@ func (s *service) removeAgentLocked(a *agent, why string) {
 	}
 	a.graceGen++
 	if a.logState != "" {
-		s.onStateLog(stateLogEntry{Agent: a.id, State: a.logState, Reason: a.logReason, Start: a.logSince, End: now, Duration: now.Sub(a.logSince)})
+		s.onStateLog(stateLogEntry{SessionID: a.sessionID, Agent: a.id, State: a.logState, Reason: a.logReason, Start: a.logSince, End: now, Duration: now.Sub(a.logSince)})
 	}
+	s.rec.closeSession(a.sessionID, now, why)
 	delete(s.agents, a.id)
 	s.sendLocked(s.byAgent[a.id], "agent.state_changed", stateChange{
 		From:  prev,
@@ -221,9 +233,14 @@ func (s *service) onLogin(ctx context.Context, ev event) {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	sess = s.byAgent[id]
-	a := &agent{id: id, channelID: chID, bridgeID: bridgeID, state: statePaused, reason: "login", since: now, connected: true}
+	a := &agent{id: id, channelID: chID, bridgeID: bridgeID, sessionID: newUUID(), state: statePaused, reason: "login", since: now, connected: true}
 	s.agents[id] = a
-	s.recordLocked(a, now) // abre la entrada del registro de estados
+	origin := ""
+	if sess != nil {
+		origin = sess.origin
+	}
+	s.rec.openSession(sessionRec{ID: a.sessionID, Username: id, Origin: origin, Start: now}) // antes de recordLocked: la cola conserva el orden
+	s.recordLocked(a, now)                                                                   // abre la entrada del registro de estados
 	if sess != nil && sess.conn != nil {
 		s.sendLocked(sess, "agent.state_changed", stateChange{From: stateLoggedOut, Agent: a.view()})
 	} else {
@@ -521,7 +538,7 @@ type dispositionArgs struct {
 	PauseReason string `json:"pause_reason"` // solo con next=pause
 }
 
-// cmdDisposition cierra el WRAPUP. La disposición aún no se guarda (llega con PostgreSQL).
+// cmdDisposition cierra el WRAPUP y guarda la disposición con el resumen de la llamada.
 func (s *service) cmdDisposition(agentID string, d dispositionArgs) (any, error) {
 	if !codeRe.MatchString(d.Code) {
 		return nil, cerr("bad_request", "disposición no válida: use de 1 a 12 caracteres A-Z, 0-9 o _")
@@ -552,6 +569,15 @@ func (s *service) cmdDisposition(agentID string, d dispositionArgs) (any, error)
 	if !a.connected || a.state != stateWrapup {
 		return nil, invalidState("enviar disposición", a.view().State)
 	}
+	rec := dispositionRec{SessionID: a.sessionID, Username: agentID, Code: d.Code, Note: d.Note, Next: d.Next,
+		PauseReason: reason, Suggested: a.suggested, At: time.Now().UTC()}
+	if d.Next != "pause" {
+		rec.PauseReason = ""
+	}
+	if a.last != nil {
+		rec.HasCall, rec.EndedBy, rec.Cause, rec.Answered, rec.DurationS = true, a.last.EndedBy, a.last.Cause, a.last.Answered, a.last.DurationS
+	}
+	s.rec.disposition(rec)
 	a.suggested, a.last = "", nil
 	s.log.Info("disposición recibida", "agente", agentID, "codigo", d.Code, "nota_caracteres", len([]rune(d.Note)))
 	if d.Next == "pause" {

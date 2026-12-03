@@ -1,4 +1,9 @@
-// Marcato - aplicación de control ARI (hito 3: estados del agente y canal de eventos).
+// Marcato - aplicación de control ARI (hito 4: usuarios con hash e historial en PostgreSQL).
+//
+// Uso:
+//
+//	marcato                 arranca el servicio
+//	marcato user <acción>   administra usuarios (ver `marcato user`)
 //
 // Flujo de esta versión:
 //  1. El agente se autentica (POST /sessions) y abre el canal de eventos (GET /ws).
@@ -19,7 +24,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -32,7 +36,7 @@ type config struct {
 	password string
 	app      string
 	apiAddr  string // dirección de la API HTTP/WebSocket
-	creds    map[string]string
+	dbURL    string // MARCATO_DATABASE_URL (sin clave; la clave va en PGPASSWORD)
 	svc      svcConfig
 }
 
@@ -43,15 +47,14 @@ func loadConfig() (config, error) {
 		password: os.Getenv("MARCATO_ARI_PASSWORD"),
 		app:      getenv("MARCATO_ARI_APP", "marcato"),
 		apiAddr:  getenv("MARCATO_API_ADDR", "127.0.0.1:8080"),
+		dbURL:    os.Getenv("MARCATO_DATABASE_URL"),
 	}
 	if c.password == "" {
 		return c, fmt.Errorf("falta la variable de entorno MARCATO_ARI_PASSWORD")
 	}
-	creds, err := parseCreds(os.Getenv("MARCATO_AGENTS"))
-	if err != nil {
-		return c, err
+	if c.dbURL == "" {
+		return c, fmt.Errorf("falta la variable de entorno MARCATO_DATABASE_URL (p. ej. postgres://marcato@127.0.0.1:5432/marcato?sslmode=disable; la clave va en PGPASSWORD)")
 	}
-	c.creds = creds
 	c.svc = defaultSvcConfig()
 	if v := os.Getenv("MARCATO_GRACE_SECONDS"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -61,23 +64,6 @@ func loadConfig() (config, error) {
 		c.svc.grace = time.Duration(n) * time.Second
 	}
 	return c, nil
-}
-
-// parseCreds lee MARCATO_AGENTS con el formato "1001=clave1,1002=clave2".
-// Es provisional: las claves no pueden contener comas. Luego vendrá PostgreSQL con hash.
-func parseCreds(v string) (map[string]string, error) {
-	out := map[string]string{}
-	if strings.TrimSpace(v) == "" {
-		return nil, fmt.Errorf("falta la variable de entorno MARCATO_AGENTS (formato 1001=clave,1002=clave)")
-	}
-	for _, part := range strings.Split(v, ",") {
-		id, pw, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok || !agentIDRe.MatchString(id) || len(pw) < 8 {
-			return nil, fmt.Errorf("MARCATO_AGENTS: cada entrada debe ser id=clave, con id alfanumérico y clave de 8 caracteres o más")
-		}
-		out[id] = pw
-	}
-	return out, nil
 }
 
 func getenv(key, def string) string {
@@ -101,6 +87,10 @@ type event struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "user" {
+		os.Exit(runUserCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	var level slog.LevelVar
 	if os.Getenv("MARCATO_LOG_LEVEL") == "debug" {
 		level.Set(slog.LevelDebug)
@@ -116,7 +106,23 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	svc := newService(log, newARIClient(cfg), cfg.svc, cfg.creds)
+	if os.Getenv("MARCATO_AGENTS") != "" {
+		log.Warn("MARCATO_AGENTS ya no se usa: los usuarios están en la base de datos (marcato user add)")
+	}
+	dbCtx, dbCancel := context.WithTimeout(ctx, 30*time.Second)
+	store, err := openPG(dbCtx, cfg.dbURL)
+	dbCancel()
+	if err != nil {
+		log.Error("base de datos", "error", err)
+		os.Exit(1)
+	}
+	if n, err := store.CloseOrphanSessions(ctx); err != nil {
+		log.Error("no se pudieron cerrar las sesiones huérfanas", "error", err)
+	} else if n > 0 {
+		log.Warn("sesiones de agente que quedaron abiertas se cerraron", "cantidad", n)
+	}
+
+	svc := newService(log, newARIClient(cfg), cfg.svc, store)
 
 	// Limpieza periódica de sesiones caducadas.
 	go func() {
@@ -141,11 +147,6 @@ func main() {
 			stop()
 		}
 	}()
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	}()
 
 	// Conexión a ARI con reconexión y espera creciente (1 s hasta 30 s).
 	wait := time.Second
@@ -167,6 +168,16 @@ func main() {
 			wait *= 2
 		}
 	}
+	// Parada ordenada: primero se cierra la API (ya no entran peticiones que usen la base), luego
+	// los agentes pasan a LOGGED_OUT (se cierran sus sesiones en el historial) y se vacía la cola
+	// antes de cerrar la base.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = srv.Shutdown(shutdownCtx)
+	shutdownCancel()
+	svc.resetAgents("service_stop")
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	svc.closeStore(flushCtx)
 	log.Info("marcato detenido")
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"net"
@@ -18,7 +19,13 @@ func newAPI(s *service) http.Handler {
 	mux.HandleFunc("POST /sessions", s.createSession)
 	mux.HandleFunc("GET /ws", s.handleWS)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.store.Ping(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "db": "unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "db": "ok"})
 	})
 	mux.HandleFunc("GET /test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -45,13 +52,21 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `cuerpo no válido; use {"agent":"1001","password":"..."}`})
 		return
 	}
-	if !s.checkPassword(body.Agent, body.Password) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	ok, err := s.checkPassword(ctx, body.Agent, body.Password)
+	if err != nil {
+		s.log.Error("no se pudo consultar los usuarios", "error", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "servicio de datos no disponible; intente de nuevo"})
+		return
+	}
+	if !ok {
 		s.loginFailed(ip)
 		s.log.Warn("inicio de sesión rechazado", "agente", body.Agent, "origen", ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "usuario o contraseña incorrectos"})
 		return
 	}
-	tok, exp, err := s.newSession(body.Agent)
+	tok, exp, err := s.newSessionFrom(body.Agent, ip)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno"})
 		return

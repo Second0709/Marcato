@@ -1,9 +1,8 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -53,6 +52,7 @@ type session struct {
 	conn       *wsConn
 	seq        uint64    // número de secuencia de los eventos de este agente
 	loginUntil time.Time // permiso para que el agente entre por la extensión de audio
+	origin     string    // dirección desde la que se autenticó
 	acks       map[string]ackMsg
 	ackOrder   []string
 }
@@ -102,13 +102,23 @@ type stateChange struct {
 
 // --- credenciales y sesiones ---
 
-func (s *service) checkPassword(agentID, password string) bool {
-	want, ok := s.creds[agentID]
-	if !ok {
-		want = "\x00sin-agente" // se compara igual para no revelar si el usuario existe
+// checkPassword valida usuario y clave contra la base. Un error significa que no se pudo
+// comprobar (no que la clave sea incorrecta). Si el usuario no existe se hace igual el cálculo
+// del hash, para no revelar por la demora qué usuarios existen.
+func (s *service) checkPassword(ctx context.Context, agentID, password string) (bool, error) {
+	if len(password) > maxPasswordLen || !agentIDRe.MatchString(agentID) {
+		verifyDummy("")
+		return false, nil
 	}
-	a, b := sha256.Sum256([]byte(want)), sha256.Sum256([]byte(password))
-	return subtle.ConstantTimeCompare(a[:], b[:]) == 1 && ok
+	hash, ok, err := s.store.UserCredentials(ctx, agentID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		verifyDummy(password)
+		return false, nil
+	}
+	return verifyPassword(hash, password), nil
 }
 
 func newToken() (string, error) {
@@ -151,6 +161,10 @@ func (s *service) loginFailed(ip string) {
 
 // newSession crea una sesión y revoca la anterior del mismo agente.
 func (s *service) newSession(agentID string) (string, time.Time, error) {
+	return s.newSessionFrom(agentID, "")
+}
+
+func (s *service) newSessionFrom(agentID, origin string) (string, time.Time, error) {
 	tok, err := newToken()
 	if err != nil {
 		return "", time.Time{}, err
@@ -161,7 +175,7 @@ func (s *service) newSession(agentID string) (string, time.Time, error) {
 	if old := s.byAgent[agentID]; old != nil {
 		s.dropSessionLocked(old, "replaced")
 	}
-	sess := &session{token: tok, agentID: agentID, expires: exp, acks: map[string]ackMsg{}}
+	sess := &session{token: tok, agentID: agentID, expires: exp, origin: origin, acks: map[string]ackMsg{}}
 	s.sessions[tok] = sess
 	s.byAgent[agentID] = sess
 	return tok, exp, nil
