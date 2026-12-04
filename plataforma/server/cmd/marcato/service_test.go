@@ -265,7 +265,7 @@ func TestFlujoCompleto(t *testing.T) {
 	}
 	callID := res.(map[string]string)["call_id"]
 	reqs := f.take()
-	if len(reqs) != 1 || !strings.Contains(reqs[0], "endpoint=Local%2F601%40marcato-agents%2Fn") ||
+	if len(reqs) != 1 || !strings.Contains(reqs[0], "endpoint=Local%2F601%40marcato-outbound%2Fn") ||
 		!strings.Contains(reqs[0], "appArgs=call%2C1001") || !strings.Contains(reqs[0], "channelId="+callID) {
 		t.Fatalf("originate inesperado: %q", reqs)
 	}
@@ -278,7 +278,7 @@ func TestFlujoCompleto(t *testing.T) {
 	drain(t, c)
 
 	// La llamada contesta: call.answered y luego IN_CALL.
-	s.handleEvent(ctx, mkEvent("StasisStart", callID, "Local/601@marcato-agents-00000001;1", "call", "1001"))
+	s.handleEvent(ctx, mkEvent("StasisStart", callID, "Local/601@marcato-outbound-00000001;1", "call", "1001"))
 	expect(t, f.take(), "POST /ari/bridges/agent-1001/addChannel?channel="+callID)
 	ev = drain(t, c)
 	sameTypes(t, ev, "call.answered", "agent.state_changed")

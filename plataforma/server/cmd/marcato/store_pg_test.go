@@ -370,7 +370,7 @@ func TestPGServicioDeExtremoAExtremo(t *testing.T) {
 		t.Fatal(err)
 	}
 	callID := res.(map[string]string)["call_id"]
-	s.handleEvent(ctx, mkEvent("StasisStart", callID, "Local/601@marcato-agents-00000001;1", "call", "1001"))
+	s.handleEvent(ctx, mkEvent("StasisStart", callID, "Local/601@marcato-outbound-00000001;1", "call", "1001"))
 	s.handleEvent(ctx, withCause(mkEvent("ChannelDestroyed", callID, "Local/601@x;1"), 16))
 	if _, err := s.cmdDisposition("1001", dispositionArgs{Code: "SALE", Note: "interesado"}); err != nil {
 		t.Fatal(err)

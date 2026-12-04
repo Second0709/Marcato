@@ -11,9 +11,12 @@ import (
 	"time"
 )
 
-// callDialplanContext es el contexto de extensions.conf al que se envían las
-// llamadas de prueba. En fases posteriores será el carrier de la campaña.
-const callDialplanContext = "marcato-agents"
+// callDialplanContext es el contexto de extensions.conf al que el servidor
+// origina las llamadas. Es distinto del contexto de los endpoints SIP de los
+// agentes ("marcato-agents"): ningún endpoint SIP puede marcarlo, de modo que
+// un agente no puede saltarse las validaciones del servicio. En fases
+// posteriores aquí se enrutará al carrier de la campaña.
+const callDialplanContext = "marcato-outbound"
 
 var (
 	numberRe  = regexp.MustCompile(`^\+?[0-9]{1,20}$`)
