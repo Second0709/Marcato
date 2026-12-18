@@ -21,6 +21,7 @@ type wsEnv struct {
 
 func newWSEnv(t *testing.T) *wsEnv {
 	s, f := newTestService(t)
+	s.cfg.testPage = true // este entorno también cubre la página /test
 	srv := httptest.NewServer(newAPI(s))
 	t.Cleanup(srv.Close)
 	return &wsEnv{s: s, f: f, http: srv}

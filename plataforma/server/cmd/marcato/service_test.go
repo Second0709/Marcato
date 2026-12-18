@@ -21,6 +21,10 @@ type fakeARI struct {
 	reqs   []string
 	status int // si no es 0, todas las respuestas llevan este código de error
 	srv    *httptest.Server
+
+	// Estado opcional del Asterisk falso (lo usan las pruebas de revocación): canales vivos y puentes.
+	chans   map[string]string   // id -> nombre
+	bridges map[string][]string // puente -> canales
 }
 
 func newFakeARI(t *testing.T) *fakeARI {
@@ -35,10 +39,95 @@ func newFakeARI(t *testing.T) *fakeARI {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if f.serve(w, r) {
+			return
+		}
 		_, _ = w.Write([]byte("{}"))
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// serve responde a las consultas que dependen del estado (listar canales, ver un puente) y aplica
+// el efecto de colgar un canal o destruir un puente. Devuelve true si ya respondió.
+func (f *fakeARI) serve(w http.ResponseWriter, r *http.Request) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/ari/channels":
+		list := []map[string]string{}
+		for id, name := range f.chans {
+			list = append(list, map[string]string{"id": id, "name": name})
+		}
+		_ = json.NewEncoder(w).Encode(list)
+		return true
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/ari/bridges/"):
+		id := strings.TrimPrefix(r.URL.Path, "/ari/bridges/")
+		chs, ok := f.bridges[id]
+		if !ok {
+			http.Error(w, "el puente no existe", http.StatusNotFound)
+			return true
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "channels": chs})
+		return true
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/ari/channels/"):
+		id := strings.TrimPrefix(r.URL.Path, "/ari/channels/")
+		delete(f.chans, id)
+		for b, chs := range f.bridges {
+			var keep []string
+			for _, c := range chs {
+				if c != id {
+					keep = append(keep, c)
+				}
+			}
+			f.bridges[b] = keep
+		}
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/ari/bridges/"):
+		delete(f.bridges, strings.TrimPrefix(r.URL.Path, "/ari/bridges/"))
+	}
+	return false
+}
+
+// addChannel y addBridge preparan el Asterisk falso para las pruebas de revocación.
+func (f *fakeARI) addChannel(id, name string, bridge string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.chans == nil {
+		f.chans, f.bridges = map[string]string{}, map[string][]string{}
+	}
+	f.chans[id] = name
+	if bridge != "" {
+		f.bridges[bridge] = append(f.bridges[bridge], id)
+	}
+}
+
+func (f *fakeARI) addBridge(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.chans == nil {
+		f.chans, f.bridges = map[string]string{}, map[string][]string{}
+	}
+	if f.bridges[id] == nil {
+		f.bridges[id] = []string{}
+	}
+}
+
+// alive devuelve los ids de los canales vivos, y hasBridge si el puente existe.
+func (f *fakeARI) alive() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for id := range f.chans {
+		out = append(out, id)
+	}
+	return out
+}
+
+func (f *fakeARI) hasBridge(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.bridges[id]
+	return ok
 }
 
 func (f *fakeARI) take() []string {

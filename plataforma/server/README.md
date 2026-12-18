@@ -50,12 +50,37 @@ Las migraciones se aplican solas al arrancar.
 | `PGPASSWORD` | Clave de PostgreSQL | |
 | `MARCATO_ARI_PASSWORD` | Clave de ARI | obligatoria |
 | `MARCATO_ARI_URL`, `MARCATO_ARI_USER`, `MARCATO_ARI_APP` | ARI | `http://127.0.0.1:8088`, `marcato`, `marcato` |
-| `MARCATO_API_ADDR` | Dirección de la API HTTP y WebSocket | `127.0.0.1:8080` |
+| `MARCATO_API_ADDR` | Dirección de la API HTTP y WebSocket. Detrás del proxy déjela en el valor por defecto | `127.0.0.1:8080` |
+| `MARCATO_ENABLE_TEST_PAGE` | `1` sirve la página `/test` (solo pruebas) | apagada |
+| `MARCATO_CRED_CHECK_SECONDS` | Cada cuántos segundos se comprueba si cambió la clave o se desactivó a un agente con sesión (1–300) | 5 |
 | `MARCATO_GRACE_SECONDS` | Periodo de gracia en DISCONNECTED | 30 |
 | `MARCATO_LOG_LEVEL` | `debug` para más detalle | |
 
 **Cambio incompatible:** `MARCATO_AGENTS` ya no se usa (las claves en texto plano desaparecen). Si sigue
 definida, el servicio lo avisa en el log y la ignora.
+
+## Detrás del proxy HTTPS
+
+El servicio escucha solo en `127.0.0.1:8080` y el acceso desde fuera pasa por Caddy en el 443
+(`deploy/server/setup-proxy.sh`). Como todas las conexiones llegan entonces desde `127.0.0.1`, la dirección del
+cliente (límite de intentos y origen de la sesión) se toma de `X-Forwarded-For`, **solo** si la conexión directa
+es de loopback y usando la **última** entrada, la que añade el proxy: así un cliente no puede falsearla.
+El WebSocket sigue exigiendo mismo origen (el proxy conserva la cabecera `Host`).
+
+## Revocación de credenciales
+
+Cuando cambian las credenciales de un agente se corta de inmediato todo lo suyo: la sesión y el canal de
+eventos (`agent.state_changed` a LOGGED_OUT y `session.expired`, con el motivo), la llamada en curso o en
+marcación, su canal de audio y su puente. Después se comprueba en Asterisk que no quede ningún canal suyo vivo
+(los de su extensión `PJSIP/<agente>-…` ni nadie en su puente `agent-<agente>`), aunque el servicio hubiera
+perdido su estado. Todo pasa por `revokeAgent` (`revoke.go`), para que cualquier motivo deje al agente igual de cortado.
+
+- **Clave de Marcato** (`marcato user passwd`) o **desactivar** al usuario (`marcato user disable`): el servicio
+  guarda una huella de las credenciales con las que se autenticó cada sesión y la compara cada
+  `MARCATO_CRED_CHECK_SECONDS` con la de la base. Motivos: `credentials_changed` y `user_disabled`. El corte
+  llega en ese plazo como máximo (5 s por defecto). Si no puede leer la base **no corta nada** (el audio no
+  depende de PostgreSQL). Quien vuelve a entrar con la clave nueva no es cortado.
+- **Clave SIP:** la rotación por ARI (punto 2 del hito 5.0, pendiente) llamará a la misma función.
 
 ## Usuarios
 

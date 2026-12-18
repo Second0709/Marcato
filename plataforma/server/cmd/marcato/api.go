@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"net"
 	"net/http"
 	"time"
 )
@@ -13,7 +12,8 @@ import (
 var testPage []byte
 
 // newAPI devuelve la API HTTP: creación de sesiones y canal de eventos.
-// Mientras no haya TLS (hito posterior) debe escuchar solo en la red local de pruebas.
+// Debe escuchar solo en 127.0.0.1: el acceso desde fuera pasa por el proxy HTTPS (Caddy), que reenvía aquí.
+// La página /test solo se sirve si MARCATO_ENABLE_TEST_PAGE=1.
 func newAPI(s *service) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /sessions", s.createSession)
@@ -27,19 +27,18 @@ func newAPI(s *service) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "db": "ok"})
 	})
-	mux.HandleFunc("GET /test", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
-		_, _ = w.Write(testPage)
-	})
+	if s.cfg.testPage {
+		mux.HandleFunc("GET /test", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'")
+			_, _ = w.Write(testPage)
+		})
+	}
 	return mux
 }
 
 func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
-	}
+	ip := clientIP(r)
 	if !s.loginAllowed(ip) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "demasiados intentos; espere un minuto"})
 		return
@@ -54,7 +53,7 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	ok, err := s.checkPassword(ctx, body.Agent, body.Password)
+	ok, stamp, err := s.checkPasswordStamp(ctx, body.Agent, body.Password)
 	if err != nil {
 		s.log.Error("no se pudo consultar los usuarios", "error", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "servicio de datos no disponible; intente de nuevo"})
@@ -71,6 +70,7 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno"})
 		return
 	}
+	s.setSessionStamp(tok, stamp)
 	s.log.Info("sesión creada", "agente", body.Agent, "expira", exp.Format(time.RFC3339))
 	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "agent": body.Agent, "expires_at": exp})
 }

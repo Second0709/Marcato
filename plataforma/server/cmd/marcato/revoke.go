@@ -1,0 +1,204 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+)
+
+// Revocación de credenciales.
+//
+// Cuando cambian las credenciales de un agente (su clave de Marcato, o su clave SIP cuando se
+// rote por ARI) se corta de inmediato todo lo suyo: la sesión y el canal de eventos, la llamada
+// en curso o en marcación, su canal de audio y su puente. Después se comprueba en Asterisk que no
+// quede ningún canal suyo vivo: ni el de su extensión SIP (PJSIP/<agente>-…) ni nadie en su puente.
+//
+// Todo pasa por revokeAgent, para que cualquier motivo de revocación (clave de Marcato, clave SIP,
+// usuario desactivado, orden de un administrador) deje al agente exactamente igual de cortado.
+
+const (
+	revokeCredentialsChanged = "credentials_changed" // se cambió su clave
+	revokeUserDisabled       = "user_disabled"       // se desactivó (o borró) el usuario
+)
+
+// sweepPause es la espera entre pasadas de la comprobación final de canales (variable para las pruebas).
+var sweepPause = 300 * time.Millisecond
+
+// credStamp resume las credenciales vigentes de un usuario. Cambia si se cambia la clave: el hash
+// lleva una sal aleatoria, así que ni siquiera volver a poner la misma clave pasa inadvertido.
+func credStamp(hash string) string {
+	sum := sha256.Sum256([]byte(hash))
+	return hex.EncodeToString(sum[:8])
+}
+
+// setSessionStamp anota con qué credenciales se autenticó una sesión recién creada.
+func (s *service) setSessionStamp(token, stamp string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess := s.sessions[token]; sess != nil {
+		sess.stamp = stamp
+	}
+}
+
+// revokeAgent corta de inmediato todo lo del agente. Es idempotente.
+func (s *service) revokeAgent(agentID, reason string) { s.revoke(agentID, "", reason) }
+
+// revoke hace el corte. Con expect != "" solo actúa si la sesión del agente sigue siendo la que se
+// midió: si entre medias volvió a iniciar sesión con la clave nueva, no se le corta. Devuelve false
+// si no actuó por eso.
+func (s *service) revoke(agentID, expect, reason string) bool {
+	bridgeID := "agent-" + agentID
+
+	s.mu.Lock()
+	sess := s.byAgent[agentID]
+	if expect != "" && (sess == nil || sess.stamp != expect) {
+		s.mu.Unlock()
+		return false
+	}
+	var snap agent
+	a := s.agents[agentID]
+	hadAgent := a != nil
+	if hadAgent {
+		snap = *a
+		s.removeAgentLocked(a, reason) // LOGGED_OUT con el motivo, y cierra su fila de historial
+	}
+	if sess != nil {
+		s.dropSessionLocked(sess, reason) // session.expired y corte del canal de eventos
+	}
+	s.mu.Unlock()
+
+	ctx, cancel := ariCtx()
+	defer cancel()
+	// Quién había en su puente, antes de destruirlo (incluye tramos que el servicio no conociera).
+	members, err := s.ari.bridgeChannels(ctx, bridgeID)
+	if err != nil && !isStatus(err, 404) {
+		s.log.Warn("no se pudo consultar el puente del agente", "agente", agentID, "error", err)
+	}
+	if hadAgent {
+		s.teardown(ctx, snap, true)
+	}
+	left := s.sweepAgentChannels(ctx, agentID, members)
+	if err := s.ari.destroyBridge(ctx, bridgeID); err != nil && !isStatus(err, 404) {
+		s.log.Warn("no se pudo destruir el puente del agente", "agente", agentID, "error", err)
+	}
+
+	switch {
+	case left > 0:
+		s.log.Error("INCIDENCIA: tras revocar al agente siguen vivos canales suyos", "agente", agentID, "motivo", reason, "canales", left)
+	case left < 0:
+		s.log.Error("INCIDENCIA: no se pudo comprobar que el agente quedara sin canales", "agente", agentID, "motivo", reason)
+	default:
+		s.log.Warn("credenciales del agente revocadas: sesión y llamadas cortadas",
+			"agente", agentID, "motivo", reason, "con_audio", hadAgent, "llamada", snap.callID != "")
+	}
+	return true
+}
+
+// sweepAgentChannels cuelga cualquier canal que Asterisk todavía tenga del agente: los de su
+// extensión SIP, los que siguiera teniendo en su puente (known) y los que aparezcan mientras tanto.
+// Repite hasta que no quede ninguno. Devuelve cuántos seguían vivos al terminar (0 = todo cortado)
+// o -1 si no se pudo consultar a Asterisk.
+func (s *service) sweepAgentChannels(ctx context.Context, agentID string, known []string) int {
+	prefix := "PJSIP/" + agentID + "-"
+	ids := map[string]bool{}
+	for _, id := range known {
+		ids[id] = true
+	}
+	alive := func() (map[string]bool, error) {
+		chans, err := s.ari.listChannels(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]bool{}
+		for _, c := range chans {
+			if ids[c.ID] || strings.HasPrefix(c.Name, prefix) {
+				ids[c.ID] = true
+				out[c.ID] = true
+			}
+		}
+		return out, nil
+	}
+	for pass := 0; pass < 3; pass++ {
+		live, err := alive()
+		if err != nil {
+			s.log.Error("no se pudo listar los canales de Asterisk", "agente", agentID, "error", err)
+			for id := range ids { // al menos lo conocido
+				_ = s.ari.hangup(ctx, id)
+			}
+			return -1
+		}
+		if len(live) == 0 {
+			return 0
+		}
+		for id := range live {
+			if err := s.ari.hangup(ctx, id); err != nil && !isStatus(err, 404) {
+				s.log.Warn("no se pudo colgar un canal del agente", "agente", agentID, "canal", id, "error", err)
+			}
+		}
+		time.Sleep(sweepPause)
+	}
+	live, err := alive()
+	if err != nil {
+		return -1
+	}
+	return len(live)
+}
+
+// checkCredentials comprueba, para cada agente con sesión, que su clave no cambió ni se le
+// desactivó desde que inició sesión, y revoca a los que sí. Si no puede leer la base no corta
+// nada: el audio no debe depender de PostgreSQL.
+func (s *service) checkCredentials(ctx context.Context) {
+	type item struct{ id, stamp string }
+	s.mu.Lock()
+	var items []item
+	for id, sess := range s.byAgent {
+		if sess.stamp != "" {
+			items = append(items, item{id, sess.stamp})
+		}
+	}
+	s.mu.Unlock()
+
+	for _, it := range items {
+		hash, ok, err := s.store.UserCredentials(ctx, it.id)
+		if err != nil {
+			s.warnCredentialsCheck(err)
+			return
+		}
+		switch {
+		case !ok:
+			s.revoke(it.id, it.stamp, revokeUserDisabled)
+		case credStamp(hash) != it.stamp:
+			s.revoke(it.id, it.stamp, revokeCredentialsChanged)
+		}
+	}
+}
+
+func (s *service) warnCredentialsCheck(err error) {
+	s.mu.Lock()
+	quiet := time.Since(s.credErrLog) < time.Minute
+	if !quiet {
+		s.credErrLog = time.Now()
+	}
+	s.mu.Unlock()
+	if !quiet {
+		s.log.Warn("no se pudo comprobar las credenciales de los agentes; no se corta nada", "error", err)
+	}
+}
+
+// watchCredentials ejecuta checkCredentials cada "every" hasta que ctx termine.
+func (s *service) watchCredentials(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			s.checkCredentials(cctx)
+			cancel()
+		}
+	}
+}

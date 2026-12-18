@@ -55,6 +55,7 @@ type session struct {
 	origin     string    // dirección desde la que se autenticó
 	acks       map[string]ackMsg
 	ackOrder   []string
+	stamp      string // huella de las credenciales con las que se autenticó (ver revoke.go)
 }
 
 type outMsg struct {
@@ -106,19 +107,30 @@ type stateChange struct {
 // comprobar (no que la clave sea incorrecta). Si el usuario no existe se hace igual el cálculo
 // del hash, para no revelar por la demora qué usuarios existen.
 func (s *service) checkPassword(ctx context.Context, agentID, password string) (bool, error) {
+	ok, _, err := s.checkPasswordStamp(ctx, agentID, password)
+	return ok, err
+}
+
+// checkPasswordStamp hace lo mismo y devuelve además la huella de las credenciales que se usaron
+// para validar (ver revoke.go), leída en la misma consulta: así un cambio de clave posterior se
+// detecta aunque ocurra justo después de iniciar sesión.
+func (s *service) checkPasswordStamp(ctx context.Context, agentID, password string) (bool, string, error) {
 	if len(password) > maxPasswordLen || !agentIDRe.MatchString(agentID) {
 		verifyDummy("")
-		return false, nil
+		return false, "", nil
 	}
 	hash, ok, err := s.store.UserCredentials(ctx, agentID)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if !ok {
 		verifyDummy(password)
-		return false, nil
+		return false, "", nil
 	}
-	return verifyPassword(hash, password), nil
+	if !verifyPassword(hash, password) {
+		return false, "", nil
+	}
+	return true, credStamp(hash), nil
 }
 
 func newToken() (string, error) {

@@ -36,6 +36,8 @@ type svcConfig struct {
 	sessionTTL  time.Duration
 	pingEvery   time.Duration // latido del canal de eventos
 	pingTimeout time.Duration // plazo para que el cliente responda al latido
+	testPage    bool          // sirve la página /test (solo pruebas; apagada por defecto)
+	credCheck   time.Duration // cada cuánto se comprueba que no cambió la clave de los agentes con sesión (0 = no)
 }
 
 func defaultSvcConfig() svcConfig {
@@ -46,6 +48,7 @@ func defaultSvcConfig() svcConfig {
 		sessionTTL:  12 * time.Hour,
 		pingEvery:   10 * time.Second,
 		pingTimeout: 5 * time.Second,
+		credCheck:   5 * time.Second,
 	}
 }
 
@@ -68,6 +71,8 @@ type service struct {
 	sessions map[string]*session
 	byAgent  map[string]*session
 	fails    map[string][]time.Time
+
+	credErrLog time.Time // último aviso de fallo al comprobar credenciales (limita el ruido del log)
 }
 
 func newService(log *slog.Logger, ari *ariClient, cfg svcConfig, store Store) *service {

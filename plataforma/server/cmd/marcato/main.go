@@ -56,12 +56,20 @@ func loadConfig() (config, error) {
 		return c, fmt.Errorf("falta la variable de entorno MARCATO_DATABASE_URL (p. ej. postgres://marcato@127.0.0.1:5432/marcato?sslmode=disable; la clave va en PGPASSWORD)")
 	}
 	c.svc = defaultSvcConfig()
+	c.svc.testPage = os.Getenv("MARCATO_ENABLE_TEST_PAGE") == "1"
 	if v := os.Getenv("MARCATO_GRACE_SECONDS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 600 {
 			return c, fmt.Errorf("MARCATO_GRACE_SECONDS debe ser un entero entre 1 y 600")
 		}
 		c.svc.grace = time.Duration(n) * time.Second
+	}
+	if v := os.Getenv("MARCATO_CRED_CHECK_SECONDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 300 {
+			return c, fmt.Errorf("MARCATO_CRED_CHECK_SECONDS debe ser un entero entre 1 y 300")
+		}
+		c.svc.credCheck = time.Duration(n) * time.Second
 	}
 	return c, nil
 }
@@ -138,8 +146,22 @@ func main() {
 		}
 	}()
 
+	// Corte inmediato si cambia la clave de un agente con sesión o se le desactiva (revoke.go).
+	if cfg.svc.credCheck > 0 {
+		go svc.watchCredentials(ctx, cfg.svc.credCheck)
+	}
+
 	// API HTTP y canal de eventos.
-	srv := &http.Server{Addr: cfg.apiAddr, Handler: newAPI(svc), ReadHeaderTimeout: 5 * time.Second}
+	if cfg.svc.testPage {
+		log.Warn("página /test habilitada (MARCATO_ENABLE_TEST_PAGE=1): solo para pruebas")
+	}
+	srv := &http.Server{
+		Addr:              cfg.apiAddr,
+		Handler:           newAPI(svc),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       2 * time.Minute, // conexiones inactivas entre peticiones; no afecta al WebSocket
+		MaxHeaderBytes:    16 << 10,
+	}
 	go func() {
 		log.Info("API escuchando", "direccion", cfg.apiAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
