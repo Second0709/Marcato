@@ -35,6 +35,7 @@
 </fieldset>
 
 <p>Tras «Login», llame a la extensión <b id="ext">700</b> desde el softphone (softphone.html) en los 30 s siguientes.</p>
+<pre id="sip" style="background:#fffbe6;padding:4px"></pre>
 <pre id="log"></pre>
 
 <script>
@@ -66,6 +67,7 @@ $("connect").onclick = async () => {
   } catch (e) { log("!", "no se pudo contactar al servidor"); return; }
   const body = await r.json();
   if (!r.ok) { log("!", body); return; }
+  if (body.sip) $("sip").textContent = "SIP (solo pruebas; vale solo para esta sesión) -> usuario: " + body.sip.username + "   clave: " + body.sip.password;
   open_(body.token);
 };
 function open_(token) {

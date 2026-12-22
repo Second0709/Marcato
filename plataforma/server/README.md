@@ -52,6 +52,7 @@ Las migraciones se aplican solas al arrancar.
 | `MARCATO_ARI_URL`, `MARCATO_ARI_USER`, `MARCATO_ARI_APP` | ARI | `http://127.0.0.1:8088`, `marcato`, `marcato` |
 | `MARCATO_API_ADDR` | Dirección de la API HTTP y WebSocket. Detrás del proxy déjela en el valor por defecto | `127.0.0.1:8080` |
 | `MARCATO_ENABLE_TEST_PAGE` | `1` sirve la página `/test` (solo pruebas) | apagada |
+| `MARCATO_SIP_DYNAMIC` | `1` activa las credenciales SIP dinámicas por ARI (ver más abajo) | desactivadas |
 | `MARCATO_CRED_CHECK_SECONDS` | Cada cuántos segundos se comprueba si cambió la clave o se desactivó a un agente con sesión (1–300) | 5 |
 | `MARCATO_GRACE_SECONDS` | Periodo de gracia en DISCONNECTED | 30 |
 | `MARCATO_LOG_LEVEL` | `debug` para más detalle | |
@@ -80,7 +81,24 @@ perdido su estado. Todo pasa por `revokeAgent` (`revoke.go`), para que cualquier
   `MARCATO_CRED_CHECK_SECONDS` con la de la base. Motivos: `credentials_changed` y `user_disabled`. El corte
   llega en ese plazo como máximo (5 s por defecto). Si no puede leer la base **no corta nada** (el audio no
   depende de PostgreSQL). Quien vuelve a entrar con la clave nueva no es cortado.
-- **Clave SIP:** la rotación por ARI (punto 2 del hito 5.0, pendiente) llamará a la misma función.
+- **Clave SIP:** con `MARCATO_SIP_DYNAMIC=1`, cada revocación (cambio de clave, usuario desactivado) deja además la
+  clave SIP del agente en un valor aleatorio que nadie conoce, y cada nuevo inicio de sesión rota la clave y corta lo
+  que el agente tuviera abierto (motivo `sip_rotated`; el audio vivía en la página anterior).
+
+## Credenciales SIP dinámicas (`sipcreds.go`)
+
+Con `MARCATO_SIP_DYNAMIC=1`, `POST /sessions` crea (la primera vez) el endpoint, el aor y el auth del agente en
+Asterisk por ARI y **rota su clave SIP en cada inicio de sesión**. La clave (32 caracteres, `crypto/rand`) se
+devuelve **una sola vez** en la respuesta (`"sip": {"username", "password"}`), que viaja por TLS y no se
+cachea; no se escribe en ningún log ni en la base de datos, y los errores de ARI nunca incluyen su cuerpo.
+Si no se puede preparar la credencial el inicio de sesión falla con 503 y no se crea sesión.
+
+- La rotación, la creación de la sesión y la revocación se serializan **por agente** (dos inicios de sesión
+  simultáneos no pueden dejar vigente la clave de uno y la sesión del otro).
+- **Requisitos en Asterisk:** `sorcery.conf` con el proveedor `astdb` detrás de `config`, y el agente **no**
+  definido en `pjsip.conf` (un objeto estático taparía al dinámico y rotar no tendría efecto).
+- La página `/test` (solo con `MARCATO_ENABLE_TEST_PAGE=1`) muestra la clave de la sesión para pegarla en el softphone.
+- Pendiente: invalidar la clave al caducar la sesión de 12 h y reconciliar usuarios al arrancar.
 
 ## Usuarios
 

@@ -60,7 +60,7 @@ fi
 
 echo "== Configuración de Marcato =="
 mkdir -p /etc/asterisk/keys
-for f in modules pjsip http ari rtp extensions; do
+for f in modules pjsip sorcery http ari rtp extensions; do
   install -m 640 "$CONF_SRC/etc/$f.conf" "/etc/asterisk/$f.conf"
 done
 sed -i "s/__ARI_PASSWORD__/${ARI_PASSWORD}/"     /etc/asterisk/ari.conf

@@ -38,6 +38,7 @@ type svcConfig struct {
 	pingTimeout time.Duration // plazo para que el cliente responda al latido
 	testPage    bool          // sirve la página /test (solo pruebas; apagada por defecto)
 	credCheck   time.Duration // cada cuánto se comprueba que no cambió la clave de los agentes con sesión (0 = no)
+	sipDynamic  bool          // rota la clave SIP de cada agente en cada inicio de sesión (ver sipcreds.go)
 }
 
 func defaultSvcConfig() svcConfig {
@@ -61,6 +62,9 @@ type service struct {
 	cfg   svcConfig
 	store Store     // usuarios (con hash) e historial
 	rec   *recorder // cola asíncrona hacia store; nunca bloquea al servicio
+
+	sip     sipCreds       // credenciales SIP dinámicas por ARI; nil = desactivadas
+	agentMu [64]sync.Mutex // por agente: rotación de su clave SIP + creación de su sesión + revocación
 
 	// onStateLog recibe cada estado terminado con su duración. Por defecto lo anota en el log
 	// y lo encola hacia agent_state_log.

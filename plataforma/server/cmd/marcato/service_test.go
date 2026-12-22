@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,13 @@ type fakeARI struct {
 	// Estado opcional del Asterisk falso (lo usan las pruebas de revocación): canales vivos y puentes.
 	chans   map[string]string   // id -> nombre
 	bridges map[string][]string // puente -> canales
+
+	// Configuración dinámica de res_pjsip (credenciales SIP): clase/id -> atributos.
+	cfg         map[string]map[string]string
+	cfgPuts     []string // clase/id de cada PUT recibido, en orden
+	failPut     string   // si no es "", los PUT cuya ruta lo contenga fallan con 500
+	lastPutPass string   // clave del último PUT recibido (para comprobar que no se filtra)
+	jitter      bool     // retrasa al azar los PUT de auth, para provocar carreras
 }
 
 func newFakeARI(t *testing.T) *fakeARI {
@@ -39,6 +47,9 @@ func newFakeARI(t *testing.T) *fakeARI {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if f.jitter && r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/res_pjsip/auth/") {
+			time.Sleep(time.Duration(rand.Intn(15)) * time.Millisecond)
+		}
 		if f.serve(w, r) {
 			return
 		}
@@ -54,6 +65,49 @@ func (f *fakeARI) serve(w http.ResponseWriter, r *http.Request) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case strings.HasPrefix(r.URL.Path, "/ari/asterisk/config/dynamic/res_pjsip/"):
+		key := strings.TrimPrefix(r.URL.Path, "/ari/asterisk/config/dynamic/res_pjsip/") // clase/id
+		switch r.Method {
+		case http.MethodPut:
+			var body struct {
+				Fields []struct{ Attribute, Value string } `json:"fields"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "cuerpo no válido", http.StatusBadRequest)
+				return true
+			}
+			for _, fl := range body.Fields {
+				if fl.Attribute == "password" {
+					f.lastPutPass = fl.Value
+				}
+			}
+			if f.failPut != "" && strings.Contains(key, f.failPut) {
+				http.Error(w, "fallo simulado", http.StatusInternalServerError)
+				return true
+			}
+			if f.cfg == nil {
+				f.cfg = map[string]map[string]string{}
+			}
+			obj := f.cfg[key]
+			if obj == nil {
+				obj = map[string]string{}
+				f.cfg[key] = obj
+			}
+			for _, fl := range body.Fields {
+				obj[fl.Attribute] = fl.Value
+			}
+			f.cfgPuts = append(f.cfgPuts, key)
+			_ = json.NewEncoder(w).Encode(obj) // como el ARI real, la respuesta trae los campos (incluida la clave)
+			return true
+		case http.MethodGet:
+			obj, ok := f.cfg[key]
+			if !ok {
+				http.Error(w, "no existe", http.StatusNotFound)
+				return true
+			}
+			_ = json.NewEncoder(w).Encode(obj)
+			return true
+		}
 	case r.Method == http.MethodGet && r.URL.Path == "/ari/channels":
 		list := []map[string]string{}
 		for id, name := range f.chans {
@@ -120,6 +174,22 @@ func (f *fakeARI) alive() []string {
 	for id := range f.chans {
 		out = append(out, id)
 	}
+	return out
+}
+
+// cfgValue devuelve un atributo de un objeto de configuración ("auth/1001", "password"), o "".
+func (f *fakeARI) cfgValue(key, attr string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cfg[key][attr]
+}
+
+// puts devuelve (y vacía) la lista de PUT de configuración recibidos.
+func (f *fakeARI) puts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.cfgPuts
+	f.cfgPuts = nil
 	return out
 }
 

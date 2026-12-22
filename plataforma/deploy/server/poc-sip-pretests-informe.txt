@@ -1,0 +1,58 @@
+Versión de Asterisk               INFO       Asterisk 22.12.0 built by root @ marcato-server on a x86_64 running Linux on 2026-11-30 03:14:47 UTC
+sorcery.conf escrito               PASS       bloque marcato-poc-sip
+Asterisk reiniciado                PASS       
+Convivencia estático+AstDB        PASS       el agente 1001 sigue cargado desde pjsip.conf
+ARI config/dynamic responde        PASS       404 esperado (1002 aún no existe)
+ARI GET endpoint/1001 (info)       INFO       HTTP 200
+ARI PUT auth/1002                  200        
+ARI PUT aor/1002                   200        
+ARI PUT endpoint/1002              200        
+Agente 1002 visible en PJSIP       PASS       
+AstDB: objetos de 1002             PASS       3 (aor, auth, endpoint)
+Agente 1001 sigue presente         PASS       
+Opciones 1001 vs 1002              DIFERENCIA ver líneas siguientes (< 1001, > 1002)
+  diferencia                       INFO       < bundle : true
+  diferencia                       INFO       > bundle : false
+  diferencia                       INFO       < webrtc : yes
+  diferencia                       INFO       > webrtc : no
+Resultado de apply                 PASS       
+T1 línea base (PUT completo)      PASS       200
+T1 PUT solo con password           PASS       200; clave cambiada y auth_type/username conservados
+T1 endpoint/aor sin modificar      PASS       
+T2 5 rotaciones seguidas           PASS       5 de 5 con 200
+T2 vigente la última clave enviada PASS       
+T2 5 rotaciones concurrentes       PASS       5 de 5 con 200
+T2 estado final coherente          PASS       vigente exactamente una de las claves enviadas
+T2 auth_type/username intactos     PASS       
+T2 endpoint/aor sin modificar      PASS       
+T2 el endpoint sigue en PJSIP      PASS       
+T3a JSON mal formado               PASS       HTTP 400; la clave no cambió
+T3b credenciales de ARI incorrectas PASS       401; la clave no cambió
+T3c atributo inexistente           PASS       HTTP 400; la clave no cambió
+T3d clave vacía                   PASS       HTTP 400; rechazada
+T3e vuelta a la clave anterior     PASS       rotar a K2 y volver a K1
+Fin: clave aleatoria desconocida   INFO       HTTP 200; use 'rotate' para fijar una clave que usted elija
+Registro vivo antes de rotar       PASS       contactos: 1
+Rotación a clave aleatoria desconocida PASS       200
+Contactos de 1002 al final         INFO       1
+Llamada con la clave vieja         PASS       no se estableció canal y Asterisk registró 5 rechazo(s) de autenticación
+Registro vivo antes de rotar       PASS       contactos: 1
+Rotación a clave aleatoria desconocida PASS       200
+Contactos de 1002 al final         INFO       1
+Llamada con la clave vieja         PASS       no se estableció canal y Asterisk registró 2 rechazo(s) de autenticación
+ARI DELETE endpoint/1002           204        
+ARI DELETE aor/1002                204        
+ARI DELETE auth/1002               204        
+Endpoint 1002 eliminado            PASS       
+Sin contactos de 1002              PASS       
+AstDB sin objetos de 1002          PASS       
+Agente 1001 sigue presente         PASS       
+ARI DELETE endpoint/1002           404        
+ARI DELETE aor/1002                404        
+ARI DELETE auth/1002               404        
+sorcery.conf restaurado            PASS       
+Asterisk reiniciado                PASS       
+Agente 1001 presente               PASS       
+Agente 1002 eliminado              PASS       
+AstDB sin claves de 1002           PASS       
+Dialplan marcato-agents (700)      PASS       

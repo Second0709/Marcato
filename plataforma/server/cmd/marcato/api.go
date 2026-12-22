@@ -65,6 +65,22 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "usuario o contraseña incorrectos"})
 		return
 	}
+	// Rotar la clave SIP y abrir la sesión es una sola operación por agente.
+	unlock := s.lockAgent(body.Agent)
+	defer unlock()
+	sipKey := ""
+	if s.sip != nil {
+		k, err := s.sip.Provision(ctx, body.Agent)
+		if err != nil {
+			s.log.Error("no se pudo preparar la credencial SIP del agente", "agente", body.Agent, "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no se pudo preparar la credencial SIP; intente de nuevo"})
+			return
+		}
+		sipKey = k
+		// La clave anterior ya no vale y la página que la usaba ya no existe (el audio vivía en ella):
+		// se corta lo que quedara abierto del agente antes de abrir la sesión nueva.
+		s.revokeLocked(body.Agent, "", revokeSIPRotated)
+	}
 	tok, exp, err := s.newSessionFrom(body.Agent, ip)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "error interno"})
@@ -72,7 +88,11 @@ func (s *service) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setSessionStamp(tok, stamp)
 	s.log.Info("sesión creada", "agente", body.Agent, "expira", exp.Format(time.RFC3339))
-	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "agent": body.Agent, "expires_at": exp})
+	resp := map[string]any{"token": tok, "agent": body.Agent, "expires_at": exp}
+	if sipKey != "" {
+		resp["sip"] = map[string]string{"username": body.Agent, "password": sipKey} // solo aquí: ni log ni base de datos
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

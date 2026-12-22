@@ -12,6 +12,9 @@
 #   sudo bash poc-sip-dinamico.sh persist     # (opcional) reinicia Asterisk y comprueba que 1002 persiste
 #   sudo bash poc-sip-dinamico.sh rotate      # cambia la clave SIP de 1002 por ARI (PUT sobre el auth existente)
 #   sudo bash poc-sip-dinamico.sh watch [min] # solo lectura: observa contactos y canales de 1002 (def. 12 min)
+#   sudo bash poc-sip-dinamico.sh pretests    # (punto 2) pruebas previas automáticas: PUT parcial, rotaciones seguidas y
+#                                             # concurrentes, rutas de fallo y vuelta a la clave anterior (claves aleatorias)
+#   sudo bash poc-sip-dinamico.sh pretest-invite  # (punto 2) prueba guiada: tras rotar, un registro vivo NO debe poder llamar
 #   sudo bash poc-sip-dinamico.sh remove      # elimina 1002 (endpoint -> aor -> auth) y verifica
 #   sudo bash poc-sip-dinamico.sh rollback    # restaura la configuración anterior y verifica 1001
 #
@@ -39,6 +42,8 @@ ARI_URL=${POC_ARI_URL:-http://127.0.0.1:8088}
 ARI_USER=${POC_ARI_USER:-marcato}
 BACKUP_ROOT=${POC_BACKUP_ROOT:-/root}
 LOG=${POC_LOG:-/var/log/marcato-poc-sip.log}
+AST_LOG=${POC_AST_LOG:-/var/log/asterisk/messages}   # donde Asterisk anota 'Failed to authenticate'
+INVITE_WINDOW=${POC_INVITE_WINDOW:-45}               # segundos que observa pretest-invite
 RESTART_TIMEOUT=${POC_RESTART_TIMEOUT:-90}
 AGENT_ID=1002          # agente dinámico de la prueba
 STATIC_ID=1001         # agente estático que NO se toca
@@ -614,6 +619,219 @@ cmd_rollback() {
   rollback_core
 }
 
+# ---------------------------------------------------------------------------
+# Pruebas previas del punto 2 (hito 5.0). Las claves de estas pruebas son aleatorias:
+# no se imprimen ni se guardan; la comparación con AstDB se hace sin mostrar el valor.
+# ---------------------------------------------------------------------------
+gen_key() { head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-32; }
+
+# PUT sobre el objeto auth del agente. Imprime SOLO el código HTTP; la respuesta (que trae la clave) se descarta.
+put_auth_fields() { # put_auth_fields ETIQUETA atributo=valor ...
+  local tag=$1 body code; shift
+  make_work
+  body="$WORK/pt.$tag.json"
+  write_body "$body" "$@"
+  code=$(printf 'user = "%s:%s"\n' "$ARI_USER" "$ARI_PASS" \
+    | curl -sS -o /dev/null -w '%{http_code}' -X PUT --max-time 20 -K - \
+        -H 'Content-Type: application/json' --data "@$body" \
+        "${ARI_URL}/ari/asterisk/config/dynamic/res_pjsip/auth/$AGENT_ID" 2>/dev/null) || code=000
+  rm -f "$body"
+  printf '%s' "$code"
+}
+put_auth_full() { put_auth_fields "$1" "auth_type=userpass" "username=$AGENT_ID" "password=$2"; }
+
+# PUT con un cuerpo ya escrito (para probar entradas inválidas) y, si se quiere, otras credenciales de ARI.
+put_auth_raw() { # put_auth_raw ARCHIVO [usuario:clave]
+  local file=$1 cred=${2:-"$ARI_USER:$ARI_PASS"} code
+  code=$(printf 'user = "%s"\n' "$cred" \
+    | curl -sS -o /dev/null -w '%{http_code}' -X PUT --max-time 20 -K - \
+        -H 'Content-Type: application/json' --data "@$file" \
+        "${ARI_URL}/ari/asterisk/config/dynamic/res_pjsip/auth/$AGENT_ID" 2>/dev/null) || code=000
+  printf '%s' "$code"
+}
+
+# El valor del objeto auth en AstDB contiene la clave: NUNCA imprimirlo.
+auth_value()      { ast "database get ps_auths/auth $AGENT_ID"; }
+auth_has_key()    { local o; o=$(auth_value); [[ $o == *'"password"'*"\"$1\""* ]]; }
+auth_has_fields() { local o; o=$(auth_value); [[ $o == *'"auth_type"'*userpass* && $o == *'"username"'*"\"$AGENT_ID\""* ]]; }
+
+auth_failures_count() {
+  local n=0
+  if [ -r "$AST_LOG" ]; then
+    n=$(grep -c "Failed to authenticate" "$AST_LOG" 2>/dev/null || true)
+  else
+    n=$(journalctl -u asterisk --no-pager 2>/dev/null | grep -c "Failed to authenticate" || true)
+  fi
+  printf '%s' "${n:-0}"
+}
+
+pretest_guard() {
+  local n
+  endpoint_exists "$AGENT_ID" || die "el agente $AGENT_ID no existe; ejecute 'apply' primero"
+  sorcery_marker_present || die "no hay bloque de la prueba en sorcery.conf; ejecute 'apply' primero"
+  n=$(astdb_count "$AGENT_ID")
+  [ "${n:-?}" = "3" ] || die "AstDB no tiene los 3 objetos de $AGENT_ID (tiene ${n:-?})"
+  n=$(agent_channels "$AGENT_ID")
+  [ "${n:-0}" = "0" ] || die "el agente $AGENT_ID tiene llamadas activas; cuelgue antes"
+}
+
+cmd_pretests() {
+  local n code i ok last k0 k1 k2 h_ep h_aor f h0 h1 okc winners kx
+  local -a keys
+  need_root; load_ari_password; set_report
+  pretest_guard
+  say "== Pruebas previas del punto 2 (claves aleatorias; no se imprimen) =="
+  say "AVISO: cambian varias veces la clave SIP de $AGENT_ID. Al terminar queda una clave aleatoria que nadie conoce;"
+  say "       para volver a usar $AGENT_ID en el softphone: 'rotate' e introduzca la clave que elija."
+  read -rp "Escriba SI para continuar: " n
+  [ "$n" = "SI" ] || die "cancelado; no se cambió nada"
+
+  h_ep=$(astdb_hash ps_endpoints/endpoint "$AGENT_ID"); h_aor=$(astdb_hash ps_aors/aor "$AGENT_ID")
+  same_ep_aor() { # same_ep_aor ETIQUETA
+    if [ "$h_ep" = "NA" ]; then rep "$1 endpoint/aor sin modificar" NOVERIF "no se pudo leer AstDB"
+    elif [ "$h_ep" = "$(astdb_hash ps_endpoints/endpoint "$AGENT_ID")" ] && [ "$h_aor" = "$(astdb_hash ps_aors/aor "$AGENT_ID")" ]; then
+      rep "$1 endpoint/aor sin modificar" PASS
+    else rep "$1 endpoint/aor sin modificar" FAIL "cambiaron"; fi
+  }
+
+  say ""; say "-- T1: PUT con solo 'password' (limitación R4)"
+  k0=$(gen_key); k1=$(gen_key)
+  code=$(put_auth_full t1a "$k0")
+  if [ "$code" != "200" ] || ! auth_has_key "$k0"; then
+    rep "T1 línea base (PUT completo)" FAIL "HTTP $code"; die "sin línea base no se puede seguir"
+  fi
+  rep "T1 línea base (PUT completo)" PASS "200"
+  code=$(put_auth_fields t1b "password=$k1")
+  if [ "$code" = "200" ]; then
+    if auth_has_key "$k1" && auth_has_fields; then
+      rep "T1 PUT solo con password" PASS "200; clave cambiada y auth_type/username conservados"
+    elif auth_has_key "$k1"; then
+      rep "T1 PUT solo con password" FAIL "200, pero el objeto perdió auth_type o username: enviar SIEMPRE el objeto completo"
+      put_auth_full t1c "$k0" >/dev/null
+    else
+      rep "T1 PUT solo con password" FAIL "200, pero la clave no cambió"
+    fi
+  else
+    rep "T1 PUT solo con password" INFO "HTTP $code: no aceptado; el servicio debe enviar siempre el objeto completo"
+  fi
+  same_ep_aor "T1"
+
+  say ""; say "-- T2: rotaciones seguidas y concurrentes (R7)"
+  ok=0; last=""
+  for i in 1 2 3 4 5; do
+    kx=$(gen_key); code=$(put_auth_full "s$i" "$kx")
+    [ "$code" = "200" ] && ok=$((ok + 1)); last=$kx
+  done
+  if [ "$ok" = "5" ]; then rep "T2 5 rotaciones seguidas" PASS "5 de 5 con 200"; else rep "T2 5 rotaciones seguidas" FAIL "$ok de 5 con 200"; fi
+  if auth_has_key "$last"; then rep "T2 vigente la última clave enviada" PASS; else rep "T2 vigente la última clave enviada" FAIL; fi
+  keys=()
+  for i in 1 2 3 4 5; do keys[i]=$(gen_key); done
+  make_work
+  for i in 1 2 3 4 5; do
+    ( put_auth_full "c$i" "${keys[$i]}" >"$WORK/pt.code.$i" ) &
+  done
+  wait
+  okc=0; winners=0
+  for i in 1 2 3 4 5; do
+    [ "$(cat "$WORK/pt.code.$i" 2>/dev/null)" = "200" ] && okc=$((okc + 1))
+    auth_has_key "${keys[$i]}" && winners=$((winners + 1))
+  done
+  if [ "$okc" = "5" ]; then rep "T2 5 rotaciones concurrentes" PASS "5 de 5 con 200"; else rep "T2 5 rotaciones concurrentes" FAIL "$okc de 5 con 200"; fi
+  if [ "$winners" = "1" ]; then rep "T2 estado final coherente" PASS "vigente exactamente una de las claves enviadas"
+  else rep "T2 estado final coherente" FAIL "coinciden $winners claves (esperaba 1)"; fi
+  if auth_has_fields; then rep "T2 auth_type/username intactos" PASS; else rep "T2 auth_type/username intactos" FAIL; fi
+  same_ep_aor "T2"
+  if endpoint_exists "$AGENT_ID"; then rep "T2 el endpoint sigue en PJSIP" PASS; else rep "T2 el endpoint sigue en PJSIP" FAIL; fi
+
+  say ""; say "-- T3: rutas de fallo y vuelta a la clave anterior"
+  k1=$(gen_key); code=$(put_auth_full t3a "$k1")
+  if [ "$code" != "200" ] || ! auth_has_key "$k1"; then die "T3: no se pudo fijar la clave de partida (HTTP $code)"; fi
+  h0=$(astdb_hash ps_auths/auth "$AGENT_ID")
+  make_work
+  f="$WORK/pt.bad.json"
+  printf '{"fields":[' >"$f"
+  code=$(put_auth_raw "$f"); h1=$(astdb_hash ps_auths/auth "$AGENT_ID")
+  if [ "$code" -ge 400 ] 2>/dev/null && [ "$h0" = "$h1" ]; then rep "T3a JSON mal formado" PASS "HTTP $code; la clave no cambió"
+  else rep "T3a JSON mal formado" FAIL "HTTP $code; clave $([ "$h0" = "$h1" ] && echo igual || echo CAMBIADA)"; fi
+
+  write_body "$f" "auth_type=userpass" "username=$AGENT_ID" "password=$(gen_key)"
+  code=$(put_auth_raw "$f" "$ARI_USER:clave-incorrecta"); h1=$(astdb_hash ps_auths/auth "$AGENT_ID")
+  if [ "$code" = "401" ] && [ "$h0" = "$h1" ]; then rep "T3b credenciales de ARI incorrectas" PASS "401; la clave no cambió"
+  else rep "T3b credenciales de ARI incorrectas" FAIL "HTTP $code; clave $([ "$h0" = "$h1" ] && echo igual || echo CAMBIADA)"; fi
+
+  write_body "$f" "atributo_que_no_existe=x"
+  code=$(put_auth_raw "$f"); h1=$(astdb_hash ps_auths/auth "$AGENT_ID")
+  if [ "$code" -ge 400 ] 2>/dev/null && [ "$h0" = "$h1" ]; then rep "T3c atributo inexistente" PASS "HTTP $code; la clave no cambió"
+  else rep "T3c atributo inexistente" INFO "HTTP $code; clave $([ "$h0" = "$h1" ] && echo igual || echo CAMBIADA)"; fi
+
+  write_body "$f" "auth_type=userpass" "username=$AGENT_ID" "password="
+  code=$(put_auth_raw "$f"); h1=$(astdb_hash ps_auths/auth "$AGENT_ID")
+  if [ "$code" -ge 400 ] 2>/dev/null && [ "$h0" = "$h1" ]; then rep "T3d clave vacía" PASS "HTTP $code; rechazada"
+  else rep "T3d clave vacía" INFO "HTTP $code; ARI la acepta: el servicio debe exigir longitud mínima ANTES del PUT"; fi
+  rm -f "$f"
+  code=$(put_auth_full t3z "$k1")   # restablece la clave de partida
+  if [ "$code" != "200" ] || ! auth_has_key "$k1"; then rep "T3 restablecer clave de partida" FAIL "HTTP $code"; fi
+
+  k2=$(gen_key)
+  code=$(put_auth_full t3e "$k2")
+  if [ "$code" = "200" ] && auth_has_key "$k2"; then
+    code=$(put_auth_full t3f "$k1")
+    if [ "$code" = "200" ] && auth_has_key "$k1"; then rep "T3e vuelta a la clave anterior" PASS "rotar a K2 y volver a K1"
+    else rep "T3e vuelta a la clave anterior" FAIL "HTTP $code"; fi
+  else rep "T3e vuelta a la clave anterior" FAIL "no se pudo rotar a K2 (HTTP $code)"; fi
+
+  code=$(put_auth_full t3end "$(gen_key)")
+  rep "Fin: clave aleatoria desconocida" INFO "HTTP $code; use 'rotate' para fijar una clave que usted elija"
+  say ""
+  say "Siguiente: sudo bash $0 pretest-invite   (prueba guiada con el softphone)"
+  [ -z "$REPORT" ] || say " Informe: $REPORT"
+}
+
+cmd_pretest_invite() {
+  local code n k f0 f1 ch t=0 hit=0
+  need_root; load_ari_password; set_report
+  pretest_guard
+  say "== Prueba guiada: tras rotar la clave, un registro vivo NO debe poder llamar =="
+  say "1) Elegirá una clave para $AGENT_ID y la usará para registrarlo en softphone.html."
+  say "2) El script rotará la clave a un valor aleatorio desconocido (sin tocar el registro)."
+  say "3) Usted pulsará 'Llamar 700' SIN volver a registrar. La llamada debe FALLAR."
+  read_agent_password "la clave SIP con la que se registrará ahora"
+  code=$(put_auth_full inv0 "$AGENT_PASS"); AGENT_PASS=""
+  [ "$code" = "200" ] || die "no se pudo fijar la clave (HTTP $code)"
+  say ""
+  say "Ahora, en softphone.html: usuario $AGENT_ID, esa clave -> 'Conectar y registrar'. Debe decir 'Registrado'."
+  read -rp "Cuando aparezca registrado pulse Enter: " n
+  n=$(contacts_of "$AGENT_ID")
+  [ "${n:-0}" -ge 1 ] 2>/dev/null || die "Asterisk no ve ningún contacto de $AGENT_ID; no se puede hacer la prueba"
+  rep "Registro vivo antes de rotar" PASS "contactos: $n"
+
+  k=$(gen_key); code=$(put_auth_full inv1 "$k"); k=""
+  [ "$code" = "200" ] || die "no se pudo rotar (HTTP $code)"
+  rep "Rotación a clave aleatoria desconocida" PASS "200"
+  f0=$(auth_failures_count)
+  say ""
+  say ">>> AHORA: en el softphone, SIN volver a registrar, pulse 'Llamar 700'. Observando $INVITE_WINDOW s..."
+  while [ "$t" -lt "$INVITE_WINDOW" ]; do
+    ch=$(agent_channels "$AGENT_ID")
+    if [ "${ch:-0}" -gt 0 ] 2>/dev/null; then hit=1; break; fi
+    sleep 1; t=$((t + 1))
+  done
+  f1=$(auth_failures_count)
+  n=$(contacts_of "$AGENT_ID")
+  rep "Contactos de $AGENT_ID al final" INFO "$n"
+  if [ "$hit" = "1" ]; then
+    rep "Llamada con la clave vieja" FAIL "SE ESTABLECIÓ un canal de $AGENT_ID: rotar la clave no bloquea llamadas nuevas"
+  elif [ "${f1:-0}" -gt "${f0:-0}" ] 2>/dev/null; then
+    rep "Llamada con la clave vieja" PASS "no se estableció canal y Asterisk registró $((f1 - f0)) rechazo(s) de autenticación"
+  else
+    rep "Llamada con la clave vieja" NOVERIF "no se estableció canal, pero tampoco se vio ningún rechazo: ¿pulsó 'Llamar 700'? repita la prueba"
+  fi
+  say ""
+  say "Para dejarlo todo como estaba: sudo bash $0 remove   y luego   sudo bash $0 rollback"
+  [ -z "$REPORT" ] || say " Informe: $REPORT"
+}
+
+
 case "${1:-}" in
   preflight) cmd_preflight ;;
   apply)     cmd_apply ;;
@@ -622,6 +840,8 @@ case "${1:-}" in
   rotate)    cmd_rotate ;;
   watch)     cmd_watch "${2:-}" ;;
   remove)    cmd_remove ;;
+  pretests)  cmd_pretests ;;
+  pretest-invite) cmd_pretest_invite ;;
   rollback)  cmd_rollback ;;
-  *) echo "Uso: sudo bash $0 {preflight|apply|status|persist|rotate|watch|remove|rollback}"; exit 2 ;;
+  *) echo "Uso: sudo bash $0 {preflight|apply|status|persist|rotate|watch|remove|pretests|pretest-invite|rollback}"; exit 2 ;;
 esac

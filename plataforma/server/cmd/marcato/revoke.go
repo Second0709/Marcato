@@ -45,10 +45,22 @@ func (s *service) setSessionStamp(token, stamp string) {
 // revokeAgent corta de inmediato todo lo del agente. Es idempotente.
 func (s *service) revokeAgent(agentID, reason string) { s.revoke(agentID, "", reason) }
 
-// revoke hace el corte. Con expect != "" solo actúa si la sesión del agente sigue siendo la que se
-// midió: si entre medias volvió a iniciar sesión con la clave nueva, no se le corta. Devuelve false
-// si no actuó por eso.
+// revokeSIPRotated es el motivo cuando un nuevo inicio de sesión rota la clave SIP: la página anterior
+// ya no existe, así que se cierra lo suyo. A diferencia de los demás motivos, no invalida la clave
+// (acaba de generarse una nueva para la sesión que se abre).
+const revokeSIPRotated = "sip_rotated"
+
+// revoke hace el corte, serializado por agente con su inicio de sesión. Con expect != "" solo actúa si
+// la sesión del agente sigue siendo la que se midió: si entre medias volvió a iniciar sesión con la
+// clave nueva, no se le corta. Devuelve false si no actuó por eso.
 func (s *service) revoke(agentID, expect, reason string) bool {
+	unlock := s.lockAgent(agentID)
+	defer unlock()
+	return s.revokeLocked(agentID, expect, reason)
+}
+
+// revokeLocked es revoke para quien ya tiene el bloqueo del agente (lockAgent).
+func (s *service) revokeLocked(agentID, expect, reason string) bool {
 	bridgeID := "agent-" + agentID
 
 	s.mu.Lock()
@@ -71,6 +83,13 @@ func (s *service) revoke(agentID, expect, reason string) bool {
 
 	ctx, cancel := ariCtx()
 	defer cancel()
+	// Primero se invalida la clave SIP: así el cliente no puede volver a registrarse ni a llamar
+	// mientras se cuelga lo que tenía abierto.
+	if s.sip != nil && reason != revokeSIPRotated {
+		if err := s.sip.Invalidate(ctx, agentID); err != nil {
+			s.log.Error("no se pudo invalidar la clave SIP del agente", "agente", agentID, "motivo", reason, "error", err)
+		}
+	}
 	// Quién había en su puente, antes de destruirlo (incluye tramos que el servicio no conociera).
 	members, err := s.ari.bridgeChannels(ctx, bridgeID)
 	if err != nil && !isStatus(err, 404) {
@@ -79,33 +98,37 @@ func (s *service) revoke(agentID, expect, reason string) bool {
 	if hadAgent {
 		s.teardown(ctx, snap, true)
 	}
-	left := s.sweepAgentChannels(ctx, agentID, members)
+	left, hung := s.sweepAgentChannels(ctx, agentID, members)
 	if err := s.ari.destroyBridge(ctx, bridgeID); err != nil && !isStatus(err, 404) {
 		s.log.Warn("no se pudo destruir el puente del agente", "agente", agentID, "error", err)
 	}
 
+	acted := hadAgent || sess != nil || len(members) > 0 || hung > 0
 	switch {
 	case left > 0:
 		s.log.Error("INCIDENCIA: tras revocar al agente siguen vivos canales suyos", "agente", agentID, "motivo", reason, "canales", left)
 	case left < 0:
 		s.log.Error("INCIDENCIA: no se pudo comprobar que el agente quedara sin canales", "agente", agentID, "motivo", reason)
-	default:
+	case acted:
 		s.log.Warn("credenciales del agente revocadas: sesión y llamadas cortadas",
 			"agente", agentID, "motivo", reason, "con_audio", hadAgent, "llamada", snap.callID != "")
+	default:
+		s.log.Debug("revocación sin nada que cortar", "agente", agentID, "motivo", reason)
 	}
 	return true
 }
 
 // sweepAgentChannels cuelga cualquier canal que Asterisk todavía tenga del agente: los de su
 // extensión SIP, los que siguiera teniendo en su puente (known) y los que aparezcan mientras tanto.
-// Repite hasta que no quede ninguno. Devuelve cuántos seguían vivos al terminar (0 = todo cortado)
-// o -1 si no se pudo consultar a Asterisk.
-func (s *service) sweepAgentChannels(ctx context.Context, agentID string, known []string) int {
+// Repite hasta que no quede ninguno. Devuelve cuántos seguían vivos al terminar (0 = todo cortado;
+// -1 si no se pudo consultar a Asterisk) y cuántos canales distintos tuvo que colgar.
+func (s *service) sweepAgentChannels(ctx context.Context, agentID string, known []string) (left, hung int) {
 	prefix := "PJSIP/" + agentID + "-"
 	ids := map[string]bool{}
 	for _, id := range known {
 		ids[id] = true
 	}
+	cut := map[string]bool{}
 	alive := func() (map[string]bool, error) {
 		chans, err := s.ari.listChannels(ctx)
 		if err != nil {
@@ -127,12 +150,13 @@ func (s *service) sweepAgentChannels(ctx context.Context, agentID string, known 
 			for id := range ids { // al menos lo conocido
 				_ = s.ari.hangup(ctx, id)
 			}
-			return -1
+			return -1, len(cut)
 		}
 		if len(live) == 0 {
-			return 0
+			return 0, len(cut)
 		}
 		for id := range live {
+			cut[id] = true
 			if err := s.ari.hangup(ctx, id); err != nil && !isStatus(err, 404) {
 				s.log.Warn("no se pudo colgar un canal del agente", "agente", agentID, "canal", id, "error", err)
 			}
@@ -141,9 +165,9 @@ func (s *service) sweepAgentChannels(ctx context.Context, agentID string, known 
 	}
 	live, err := alive()
 	if err != nil {
-		return -1
+		return -1, len(cut)
 	}
-	return len(live)
+	return len(live), len(cut)
 }
 
 // checkCredentials comprueba, para cada agente con sesión, que su clave no cambió ni se le

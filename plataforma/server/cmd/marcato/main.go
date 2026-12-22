@@ -57,6 +57,7 @@ func loadConfig() (config, error) {
 	}
 	c.svc = defaultSvcConfig()
 	c.svc.testPage = os.Getenv("MARCATO_ENABLE_TEST_PAGE") == "1"
+	c.svc.sipDynamic = os.Getenv("MARCATO_SIP_DYNAMIC") == "1"
 	if v := os.Getenv("MARCATO_GRACE_SECONDS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 600 {
@@ -131,6 +132,10 @@ func main() {
 	}
 
 	svc := newService(log, newARIClient(cfg), cfg.svc, store)
+	if cfg.svc.sipDynamic {
+		svc.sip = newARISIPCreds(svc.ari)
+		log.Info("credenciales SIP dinámicas activadas: la clave SIP de cada agente se rota en cada inicio de sesión")
+	}
 
 	// Limpieza periódica de sesiones caducadas.
 	go func() {
