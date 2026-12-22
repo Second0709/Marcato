@@ -100,6 +100,16 @@ Si no se puede preparar la credencial el inicio de sesión falla con 503 y no se
 - La página `/test` (solo con `MARCATO_ENABLE_TEST_PAGE=1`) muestra la clave de la sesión para pegarla en el softphone.
 - Pendiente: invalidar la clave al caducar la sesión de 12 h y reconciliar usuarios al arrancar.
 
+## Permisos y límite de intentos
+
+- Los comandos `agent.*` son solo del rol `agent` (tabla en `authz.go`). Comando conocido sin permiso: `forbidden`;
+  comando inexistente: `unknown_type`. Cambiar el rol revoca las sesiones en unos 5 s (`MARCATO_CRED_CHECK_SECONDS`).
+- Fallos libres: 5 por usuario+IP y 20 por IP. Después, 429 con `Retry-After`: 1, 2, 4 y máximo 5 minutos. Insistir
+  durante la espera no la alarga. El contador se olvida tras 15 minutos sin fallos ni espera.
+- Un login correcto limpia el contador de usuario+IP, no el de la IP.
+- Los contadores se guardan en `login_limits` (migración `0002`). Para desbloquear a todos:
+  `DELETE FROM login_limits;` y reiniciar el servicio.
+
 ## Usuarios
 
 ```
@@ -107,6 +117,7 @@ marcato user add <id> [--name "Nombre"] [--role agent|supervisor|admin] --passwo
 marcato user passwd <id> --password-stdin
 marcato user disable <id>
 marcato user enable <id>
+marcato user role <id> agent|supervisor|admin
 ```
 
 La clave se lee de la entrada estándar y no se acepta como argumento (quedaría en el historial y en la
@@ -143,7 +154,7 @@ MARCATO_TEST_DATABASE_URL='postgres://usuario:clave@127.0.0.1:5432/base?sslmode=
   Al arrancar, las sesiones que quedaron abiertas se cierran con el motivo `service_restart`.
 - Si la base está caída más tiempo del que aguanta la cola, los registros nuevos se descartan y se avisa en el log.
 - Si la base cae justo al abrir la sesión de un agente, la apertura se recuerda y se reintenta con el siguiente registro de esa sesión; si la base vuelve, el historial posterior sí se guarda. Los estados que terminaron mientras la base estaba caída se pierden.
-- Los roles se guardan pero aún no se aplican: cualquier usuario activo puede iniciar sesión como agente.
+- Límite de intentos: no frena ataques repartidos entre muchas IP (solo avisa) ni la rotación de direcciones IPv6.
 - Pendiente de los hitos siguientes: TLS en la API, Redis (bloqueos de contactos), reconstrucción del estado desde
   Asterisk al reconectar a ARI y revocación de sesiones.
 - `go.sum` se generó sin acceso a la base de sumas de Go: la primera descarga en tu equipo la verifica.

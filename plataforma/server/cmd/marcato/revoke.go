@@ -26,20 +26,11 @@ const (
 // sweepPause es la espera entre pasadas de la comprobación final de canales (variable para las pruebas).
 var sweepPause = 300 * time.Millisecond
 
-// credStamp resume las credenciales vigentes de un usuario. Cambia si se cambia la clave: el hash
-// lleva una sal aleatoria, así que ni siquiera volver a poner la misma clave pasa inadvertido.
-func credStamp(hash string) string {
-	sum := sha256.Sum256([]byte(hash))
+// credStamp resume las credenciales vigentes de un usuario. Cambia si se cambia la clave (el hash
+// lleva una sal aleatoria, así que ni siquiera volver a poner la misma pasa inadvertido) o el rol.
+func credStamp(hash, role string) string {
+	sum := sha256.Sum256([]byte(hash + "\x00" + role))
 	return hex.EncodeToString(sum[:8])
-}
-
-// setSessionStamp anota con qué credenciales se autenticó una sesión recién creada.
-func (s *service) setSessionStamp(token, stamp string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sess := s.sessions[token]; sess != nil {
-		sess.stamp = stamp
-	}
 }
 
 // revokeAgent corta de inmediato todo lo del agente. Es idempotente.
@@ -185,7 +176,7 @@ func (s *service) checkCredentials(ctx context.Context) {
 	s.mu.Unlock()
 
 	for _, it := range items {
-		hash, ok, err := s.store.UserCredentials(ctx, it.id)
+		hash, role, ok, err := s.store.UserCredentials(ctx, it.id)
 		if err != nil {
 			s.warnCredentialsCheck(err)
 			return
@@ -193,7 +184,7 @@ func (s *service) checkCredentials(ctx context.Context) {
 		switch {
 		case !ok:
 			s.revoke(it.id, it.stamp, revokeUserDisabled)
-		case credStamp(hash) != it.stamp:
+		case credStamp(hash, role) != it.stamp:
 			s.revoke(it.id, it.stamp, revokeCredentialsChanged)
 		}
 	}

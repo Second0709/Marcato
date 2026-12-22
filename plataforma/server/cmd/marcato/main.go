@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -137,6 +138,15 @@ func main() {
 		log.Info("credenciales SIP dinámicas activadas: la clave SIP de cada agente se rota en cada inicio de sesión")
 	}
 
+	// Contadores de intentos guardados: sin ellos no se atiende (un reinicio no debe borrar esperas).
+	limCtx, limCancel := context.WithTimeout(ctx, 10*time.Second)
+	err = svc.limits.load(limCtx)
+	limCancel()
+	if err != nil {
+		log.Error("no se pudieron cargar los contadores de intentos", "error", err)
+		os.Exit(1)
+	}
+
 	// Limpieza periódica de sesiones caducadas.
 	go func() {
 		t := time.NewTicker(time.Minute)
@@ -224,7 +234,8 @@ func run(ctx context.Context, svc *service, cfg config) error {
 	defer cancel()
 	conn, _, err := websocket.Dial(dialCtx, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("conectar a ARI: %w", err)
+		// El error del cliente WebSocket incluye la URL, y la URL lleva la clave de ARI.
+		return fmt.Errorf("conectar a ARI: %s", redact(err.Error(), cfg.password))
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
@@ -248,4 +259,15 @@ func run(ctx context.Context, svc *service, cfg config) error {
 		}
 		svc.handleEvent(ctx, ev)
 	}
+}
+
+// redact quita un secreto de un texto, tal cual y codificado como en una URL.
+func redact(text, secret string) string {
+	if secret == "" {
+		return text
+	}
+	for _, v := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+		text = strings.ReplaceAll(text, v, "***")
+	}
+	return text
 }

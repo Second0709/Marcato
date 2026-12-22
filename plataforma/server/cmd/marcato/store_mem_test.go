@@ -17,16 +17,18 @@ func TestMain(m *testing.M) {
 
 // memStore es un Store en memoria para las pruebas del servicio.
 type memStore struct {
-	mu       sync.Mutex
-	users    map[string]*memUser
-	sessions map[string]*sessionRec
-	closed   map[string]string // id de sesión -> motivo
-	states   []stateLogEntry
-	disps    []dispositionRec
-	failNext int // número de llamadas de historial que fallarán (para probar reintentos)
-	pingErr  error
-	credErr  error
-	calls    int // intentos de escritura de historial, con o sin éxito
+	mu        sync.Mutex
+	users     map[string]*memUser
+	sessions  map[string]*sessionRec
+	closed    map[string]string // id de sesión -> motivo
+	states    []stateLogEntry
+	disps     []dispositionRec
+	failNext  int // número de llamadas de historial que fallarán (para probar reintentos)
+	pingErr   error
+	credErr   error
+	calls     int // intentos de escritura de historial, con o sin éxito
+	limits    map[string]limitRow
+	credDelay time.Duration // simula una base lenta, para que los intentos se solapen
 }
 
 type memUser struct {
@@ -48,17 +50,18 @@ func newMemStore(t *testing.T, users map[string]string) *memStore {
 	return m
 }
 
-func (m *memStore) UserCredentials(ctx context.Context, u string) (string, bool, error) {
+func (m *memStore) UserCredentials(ctx context.Context, u string) (string, string, bool, error) {
+	time.Sleep(m.credDelay)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.credErr != nil {
-		return "", false, m.credErr
+		return "", "", false, m.credErr
 	}
 	r := m.users[u]
 	if r == nil || !r.active {
-		return "", false, nil
+		return "", "", false, nil
 	}
-	return r.hash, true, nil
+	return r.hash, r.role, true, nil
 }
 
 func (m *memStore) CreateUser(ctx context.Context, u newUser) error {
@@ -88,6 +91,45 @@ func (m *memStore) SetActive(ctx context.Context, u string, a bool) error {
 		return ErrUserNotFound
 	}
 	m.users[u].active = a
+	return nil
+}
+
+func (m *memStore) SetRole(ctx context.Context, u, role string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.users[u] == nil {
+		return ErrUserNotFound
+	}
+	m.users[u].role = role
+	return nil
+}
+
+func (m *memStore) LoadLimits(ctx context.Context, since time.Time) ([]limitRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []limitRow
+	for _, r := range m.limits {
+		if r.LastFail.After(since) || r.BlockedUntil.After(since) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (m *memStore) SaveLimit(ctx context.Context, r limitRow) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.limits == nil {
+		m.limits = map[string]limitRow{}
+	}
+	m.limits[r.Key] = r
+	return nil
+}
+
+func (m *memStore) DeleteLimit(ctx context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.limits, key)
 	return nil
 }
 

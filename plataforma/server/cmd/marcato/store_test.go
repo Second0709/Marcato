@@ -428,10 +428,11 @@ func TestSesionesHTTPConHashYBaseCaida(t *testing.T) {
 		t.Fatalf("con la base caída: %d", code)
 	}
 	st.credErr = nil
-	for i := 0; i < maxFails; i++ {
-		if !s.loginAllowed("127.0.0.1") {
-			t.Fatal("la base caída no debe contar como intento fallido")
-		}
+	s.limits.mu.Lock()
+	defer s.limits.mu.Unlock()
+	// Siguen los dos fallos anteriores (clave mala y usuario inexistente): la IP cuenta 2, no 3.
+	if e := s.limits.entries[limitKey("ip", "127.0.0.1")]; e == nil || e.Fails != 2 || e.inflight != 0 {
+		t.Fatalf("la base caída no debe contar como intento fallido: %+v", e)
 	}
 }
 

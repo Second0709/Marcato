@@ -290,7 +290,7 @@ func TestHTTPSesionesYPaginas(t *testing.T) {
 	if c := post(`no es json`); c != http.StatusBadRequest {
 		t.Fatalf("cuerpo roto: %d", c)
 	}
-	for i := 0; i < maxFails; i++ {
+	for i := 0; i < freePairFails; i++ {
 		if c := post(`{"agent":"1001","password":"mala"}`); c != http.StatusUnauthorized {
 			t.Fatalf("clave mala %d: %d", i, c)
 		}

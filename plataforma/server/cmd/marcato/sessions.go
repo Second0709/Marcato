@@ -56,6 +56,7 @@ type session struct {
 	acks       map[string]ackMsg
 	ackOrder   []string
 	stamp      string // huella de las credenciales con las que se autenticó (ver revoke.go)
+	role       string // rol leído de la base al iniciar sesión (ver authz.go)
 }
 
 type outMsg struct {
@@ -103,34 +104,35 @@ type stateChange struct {
 
 // --- credenciales y sesiones ---
 
-// checkPassword valida usuario y clave contra la base. Un error significa que no se pudo
-// comprobar (no que la clave sea incorrecta). Si el usuario no existe se hace igual el cálculo
-// del hash, para no revelar por la demora qué usuarios existen.
-func (s *service) checkPassword(ctx context.Context, agentID, password string) (bool, error) {
-	ok, _, err := s.checkPasswordStamp(ctx, agentID, password)
-	return ok, err
+// authResult es el resultado de comprobar usuario y clave.
+type authResult struct {
+	ok     bool
+	exists bool   // el usuario existe y está activo (solo para logs y avisos; no se revela al cliente)
+	role   string // leído en la misma consulta que la clave
+	stamp  string // huella de clave y rol (ver revoke.go)
 }
 
-// checkPasswordStamp hace lo mismo y devuelve además la huella de las credenciales que se usaron
-// para validar (ver revoke.go), leída en la misma consulta: así un cambio de clave posterior se
-// detecta aunque ocurra justo después de iniciar sesión.
-func (s *service) checkPasswordStamp(ctx context.Context, agentID, password string) (bool, string, error) {
+// authenticate valida usuario y clave contra la base. Un error significa que no se pudo
+// comprobar (no que la clave sea incorrecta). Si el usuario no existe se hace igual el cálculo
+// del hash, para no revelar por la demora qué usuarios existen. Leer clave, rol y huella en
+// una sola consulta permite detectar un cambio posterior aunque ocurra justo después.
+func (s *service) authenticate(ctx context.Context, agentID, password string) (authResult, error) {
 	if len(password) > maxPasswordLen || !agentIDRe.MatchString(agentID) {
 		verifyDummy("")
-		return false, "", nil
+		return authResult{}, nil
 	}
-	hash, ok, err := s.store.UserCredentials(ctx, agentID)
+	hash, role, ok, err := s.store.UserCredentials(ctx, agentID)
 	if err != nil {
-		return false, "", err
+		return authResult{}, err
 	}
 	if !ok {
 		verifyDummy(password)
-		return false, "", nil
+		return authResult{}, nil
 	}
 	if !verifyPassword(hash, password) {
-		return false, "", nil
+		return authResult{exists: true}, nil
 	}
-	return true, credStamp(hash), nil
+	return authResult{ok: true, exists: true, role: role, stamp: credStamp(hash, role)}, nil
 }
 
 func newToken() (string, error) {
@@ -141,42 +143,9 @@ func newToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// Límite de intentos fallidos de inicio de sesión por dirección de origen.
-const (
-	maxFails   = 5
-	failWindow = time.Minute
-)
-
-func (s *service) loginAllowed(ip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cut := time.Now().Add(-failWindow)
-	kept := s.fails[ip][:0]
-	for _, t := range s.fails[ip] {
-		if t.After(cut) {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) == 0 {
-		delete(s.fails, ip)
-	} else {
-		s.fails[ip] = kept
-	}
-	return len(kept) < maxFails
-}
-
-func (s *service) loginFailed(ip string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.fails[ip] = append(s.fails[ip], time.Now())
-}
-
-// newSession crea una sesión y revoca la anterior del mismo agente.
-func (s *service) newSession(agentID string) (string, time.Time, error) {
-	return s.newSessionFrom(agentID, "")
-}
-
-func (s *service) newSessionFrom(agentID, origin string) (string, time.Time, error) {
+// openSession crea una sesión y revoca la anterior del mismo agente. El rol y la huella
+// quedan puestos desde el primer instante.
+func (s *service) openSession(agentID, origin, role, stamp string) (string, time.Time, error) {
 	tok, err := newToken()
 	if err != nil {
 		return "", time.Time{}, err
@@ -187,10 +156,17 @@ func (s *service) newSessionFrom(agentID, origin string) (string, time.Time, err
 	if old := s.byAgent[agentID]; old != nil {
 		s.dropSessionLocked(old, "replaced")
 	}
-	sess := &session{token: tok, agentID: agentID, expires: exp, origin: origin, acks: map[string]ackMsg{}}
+	sess := &session{token: tok, agentID: agentID, expires: exp, origin: origin, role: role, stamp: stamp, acks: map[string]ackMsg{}}
 	s.sessions[tok] = sess
 	s.byAgent[agentID] = sess
 	return tok, exp, nil
+}
+
+// alive dice si la sesión sigue vigente: ni revocada, ni reemplazada, ni caducada.
+func (s *service) alive(sess *session) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[sess.token] == sess && time.Now().Before(sess.expires)
 }
 
 // dropSessionLocked retira una sesión y corta su conexión. Si el agente tenía audio
@@ -294,6 +270,7 @@ func (s *service) graceExpired(id string, gen uint64) {
 // sweep cierra las sesiones caducadas. Se llama periódicamente.
 func (s *service) sweep() {
 	now := time.Now()
+	s.limits.sweep()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sess := range s.sessions {

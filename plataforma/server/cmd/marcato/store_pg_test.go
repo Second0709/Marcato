@@ -79,7 +79,7 @@ func TestPGMigracionesSonIdempotentes(t *testing.T) {
 		t.Fatal(err)
 	}
 	st2.Close()
-	if n := count(t, st, `SELECT count(*) FROM schema_migrations`); n != 1 {
+	if n := count(t, st, `SELECT count(*) FROM schema_migrations`); n != 2 {
 		t.Fatalf("migraciones registradas: %d", n)
 	}
 	for _, tbl := range []string{"users", "agent_sessions", "agent_state_log", "dispositions"} {
@@ -106,18 +106,18 @@ func TestPGUsuarios(t *testing.T) {
 		t.Fatal("un rol inválido debe rechazarlo la base")
 	}
 
-	got, ok, err := st.UserCredentials(ctx, "1001")
+	got, _, ok, err := st.UserCredentials(ctx, "1001")
 	if err != nil || !ok || got != h || !verifyPassword(got, "clave-larga-1") {
 		t.Fatalf("credenciales: ok=%v err=%v", ok, err)
 	}
-	if _, ok, _ := st.UserCredentials(ctx, "9999"); ok {
+	if _, _, ok, _ := st.UserCredentials(ctx, "9999"); ok {
 		t.Fatal("un usuario inexistente no debe devolver credenciales")
 	}
 
 	if err := st.SetActive(ctx, "1001", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := st.UserCredentials(ctx, "1001"); ok {
+	if _, _, ok, _ := st.UserCredentials(ctx, "1001"); ok {
 		t.Fatal("un usuario inactivo no debe devolver credenciales")
 	}
 	_ = st.SetActive(ctx, "1001", true)
@@ -126,7 +126,7 @@ func TestPGUsuarios(t *testing.T) {
 	if err := st.SetPassword(ctx, "1001", h2); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, _ := st.UserCredentials(ctx, "1001"); !verifyPassword(got, "otra-clave-2") || verifyPassword(got, "clave-larga-1") {
+	if got, _, _, _ := st.UserCredentials(ctx, "1001"); !verifyPassword(got, "otra-clave-2") || verifyPassword(got, "clave-larga-1") {
 		t.Fatal("la clave no cambió")
 	}
 	if err := st.SetPassword(ctx, "9999", h2); !errors.Is(err, ErrUserNotFound) {

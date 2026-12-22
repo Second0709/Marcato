@@ -128,10 +128,13 @@ func (s *service) dispatch(sess *session, env envelope) ackMsg {
 	if env.ID == "" || len(env.ID) > 64 {
 		return ackMsg{OK: false, Error: &errBody{Code: "bad_request", Message: "cada mensaje necesita un id de hasta 64 caracteres"}}
 	}
+	if !s.alive(sess) {
+		return ackMsg{Ref: env.ID, OK: false, Error: &errBody{Code: "unauthorized", Message: "sesión no válida o caducada"}}
+	}
 	if prev, ok := s.cachedAck(sess, env.ID); ok {
 		return prev
 	}
-	payload, err := s.exec(sess.agentID, env)
+	payload, err := s.exec(sess, env)
 	ack := ackMsg{Ref: env.ID, OK: err == nil, Payload: payload}
 	if err != nil {
 		code, msg := errorCode(err)

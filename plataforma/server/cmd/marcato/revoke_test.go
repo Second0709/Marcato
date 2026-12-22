@@ -74,10 +74,10 @@ func sessionOf(s *service, id string) *session {
 func TestCredStampCambiaConCadaClave(t *testing.T) {
 	h1, _ := hashPassword("misma")
 	h2, _ := hashPassword("misma") // la misma clave con otra sal
-	if credStamp(h1) == credStamp(h2) {
+	if credStamp(h1, roleAgent) == credStamp(h2, roleAgent) {
 		t.Fatal("volver a poner la misma clave también debe cambiar la huella")
 	}
-	if credStamp(h1) != credStamp(h1) {
+	if credStamp(h1, roleAgent) != credStamp(h1, roleAgent) {
 		t.Fatal("la huella debe ser estable")
 	}
 }

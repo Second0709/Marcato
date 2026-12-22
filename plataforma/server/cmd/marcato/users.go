@@ -16,6 +16,7 @@ const userUsage = `Uso:
   marcato user passwd <id> --password-stdin
   marcato user disable <id>
   marcato user enable <id>
+  marcato user role <id> agent|supervisor|admin
 
 La clave se lee de la entrada estándar (una línea) y nunca como argumento, para que no
 quede en el historial ni en la lista de procesos. Ejemplo seguro:
@@ -47,6 +48,10 @@ func runUserCommand(args []string, stdin *os.File, out, errOut io.Writer) int {
 		return 2
 	}
 
+	if action == "role" && (fs.NArg() != 1 || !validRole(fs.Arg(0))) {
+		return fail("rol no válido: use `marcato user role <id> agent|supervisor|admin`")
+	}
+
 	var hash string
 	if action == "add" || action == "passwd" {
 		if !*pwStdin {
@@ -67,7 +72,7 @@ func runUserCommand(args []string, stdin *os.File, out, errOut io.Writer) int {
 			return fail("no se pudo calcular el hash: %v", err)
 		}
 	}
-	if action == "add" && *role != "agent" && *role != "supervisor" && *role != "admin" {
+	if action == "add" && !validRole(*role) {
 		return fail("rol no válido: use agent, supervisor o admin")
 	}
 
@@ -92,6 +97,8 @@ func runUserCommand(args []string, stdin *os.File, out, errOut io.Writer) int {
 		err = st.SetActive(ctx, id, false)
 	case "enable":
 		err = st.SetActive(ctx, id, true)
+	case "role":
+		err = st.SetRole(ctx, id, fs.Arg(0))
 	default:
 		io.WriteString(errOut, userUsage)
 		return 2

@@ -54,7 +54,7 @@ func defaultSvcConfig() svcConfig {
 }
 
 // service une el estado de los agentes con las órdenes ARI y el canal de eventos.
-// s.mu protege agents, sessions, byAgent y fails. Las órdenes ARI (red) se hacen
+// s.mu protege agents, sessions y byAgent. Las órdenes ARI (red) se hacen
 // siempre con el cerrojo suelto.
 type service struct {
 	log   *slog.Logger
@@ -62,6 +62,8 @@ type service struct {
 	cfg   svcConfig
 	store Store     // usuarios (con hash) e historial
 	rec   *recorder // cola asíncrona hacia store; nunca bloquea al servicio
+
+	limits *limiter // intentos de inicio de sesión
 
 	sip     sipCreds       // credenciales SIP dinámicas por ARI; nil = desactivadas
 	agentMu [64]sync.Mutex // por agente: rotación de su clave SIP + creación de su sesión + revocación
@@ -74,7 +76,6 @@ type service struct {
 	agents   map[string]*agent
 	sessions map[string]*session
 	byAgent  map[string]*session
-	fails    map[string][]time.Time
 
 	credErrLog time.Time // último aviso de fallo al comprobar credenciales (limita el ruido del log)
 }
@@ -85,7 +86,7 @@ func newService(log *slog.Logger, ari *ariClient, cfg svcConfig, store Store) *s
 		agents:   map[string]*agent{},
 		sessions: map[string]*session{},
 		byAgent:  map[string]*session{},
-		fails:    map[string][]time.Time{},
+		limits:   newLimiter(log, store),
 	}
 	s.onStateLog = func(e stateLogEntry) {
 		log.Info("estado terminado", "agente", e.Agent, "estado", e.State, "motivo", e.Reason, "duracion", e.Duration.Round(time.Millisecond))
@@ -611,48 +612,64 @@ func decodePayload(raw json.RawMessage, v any) error {
 	return nil
 }
 
-// exec ejecuta un comando del cliente y devuelve su resultado.
-func (s *service) exec(agentID string, env envelope) (any, error) {
-	ctx, cancel := ariCtx()
-	defer cancel()
-	switch env.Type {
-	case "agent.login":
-		return s.cmdLogin(agentID)
-	case "agent.logout":
+// commands son los comandos que existen; quién puede usar cada uno lo dice permissions (authz.go).
+var commands = map[string]func(s *service, ctx context.Context, agentID string, raw json.RawMessage) (any, error){
+	"agent.login": func(s *service, _ context.Context, id string, _ json.RawMessage) (any, error) {
+		return s.cmdLogin(id)
+	},
+	"agent.logout": func(s *service, _ context.Context, id string, raw json.RawMessage) (any, error) {
 		var p struct {
 			Confirm bool `json:"confirm"`
 		}
-		if err := decodePayload(env.Payload, &p); err != nil {
+		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdLogout(agentID, p.Confirm)
-	case "agent.pause":
+		return s.cmdLogout(id, p.Confirm)
+	},
+	"agent.pause": func(s *service, _ context.Context, id string, raw json.RawMessage) (any, error) {
 		var p struct {
 			Reason string `json:"reason"`
 		}
-		if err := decodePayload(env.Payload, &p); err != nil {
+		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdPause(agentID, p.Reason)
-	case "agent.resume":
-		return s.cmdResume(agentID)
-	case "agent.dial_requested":
+		return s.cmdPause(id, p.Reason)
+	},
+	"agent.resume": func(s *service, _ context.Context, id string, _ json.RawMessage) (any, error) {
+		return s.cmdResume(id)
+	},
+	"agent.dial_requested": func(s *service, ctx context.Context, id string, raw json.RawMessage) (any, error) {
 		var p struct {
 			Number string `json:"number"`
 		}
-		if err := decodePayload(env.Payload, &p); err != nil {
+		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdDial(ctx, agentID, p.Number)
-	case "agent.hangup":
-		return s.cmdHangup(ctx, agentID)
-	case "agent.disposition":
+		return s.cmdDial(ctx, id, p.Number)
+	},
+	"agent.hangup": func(s *service, ctx context.Context, id string, _ json.RawMessage) (any, error) {
+		return s.cmdHangup(ctx, id)
+	},
+	"agent.disposition": func(s *service, _ context.Context, id string, raw json.RawMessage) (any, error) {
 		var p dispositionArgs
-		if err := decodePayload(env.Payload, &p); err != nil {
+		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdDisposition(agentID, p)
-	default:
+		return s.cmdDisposition(id, p)
+	},
+}
+
+// exec comprueba que el comando existe y que el rol de la sesión lo permite, y lo ejecuta.
+func (s *service) exec(sess *session, env envelope) (any, error) {
+	run, ok := commands[env.Type]
+	if !ok {
 		return nil, cerr("unknown_type", "tipo de mensaje desconocido: "+env.Type)
 	}
+	if !authorize(sess.role, env.Type) {
+		s.log.Warn("comando denegado", "agente", sess.agentID, "rol", sess.role, "accion", env.Type)
+		return nil, cerr("forbidden", "su rol no permite esta acción")
+	}
+	ctx, cancel := ariCtx()
+	defer cancel()
+	return run(s, ctx, sess.agentID, env.Payload)
 }

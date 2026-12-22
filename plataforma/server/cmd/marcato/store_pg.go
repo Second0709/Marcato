@@ -141,16 +141,16 @@ func isUnique(err error) bool {
 
 // --- usuarios ---
 
-func (p *pgStore) UserCredentials(ctx context.Context, username string) (string, bool, error) {
-	var hash string
-	err := p.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE username = $1 AND active`, username).Scan(&hash)
+func (p *pgStore) UserCredentials(ctx context.Context, username string) (string, string, bool, error) {
+	var hash, role string
+	err := p.db.QueryRowContext(ctx, `SELECT password_hash, role FROM users WHERE username = $1 AND active`, username).Scan(&hash, &role)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	return hash, true, nil
+	return hash, role, true, nil
 }
 
 func (p *pgStore) CreateUser(ctx context.Context, u newUser) error {
@@ -179,6 +179,43 @@ func (p *pgStore) SetPassword(ctx context.Context, username, hash string) error 
 
 func (p *pgStore) SetActive(ctx context.Context, username string, active bool) error {
 	return p.exec1(ctx, `UPDATE users SET active = $2 WHERE username = $1`, username, active)
+}
+
+func (p *pgStore) SetRole(ctx context.Context, username, role string) error {
+	return p.exec1(ctx, `UPDATE users SET role = $2 WHERE username = $1`, username, role)
+}
+
+// --- intentos de inicio de sesión ---
+
+func (p *pgStore) LoadLimits(ctx context.Context, since time.Time) ([]limitRow, error) {
+	if _, err := p.db.ExecContext(ctx, `DELETE FROM login_limits WHERE GREATEST(last_fail, blocked_until) <= $1`, since); err != nil {
+		return nil, err
+	}
+	rows, err := p.db.QueryContext(ctx, `SELECT key, fails, blocked_until, last_fail FROM login_limits`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []limitRow
+	for rows.Next() {
+		var r limitRow
+		if err := rows.Scan(&r.Key, &r.Fails, &r.BlockedUntil, &r.LastFail); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (p *pgStore) SaveLimit(ctx context.Context, r limitRow) error {
+	_, err := p.db.ExecContext(ctx, `INSERT INTO login_limits (key, fails, blocked_until, last_fail) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (key) DO UPDATE SET fails = $2, blocked_until = $3, last_fail = $4`, r.Key, r.Fails, r.BlockedUntil, r.LastFail)
+	return err
+}
+
+func (p *pgStore) DeleteLimit(ctx context.Context, key string) error {
+	_, err := p.db.ExecContext(ctx, `DELETE FROM login_limits WHERE key = $1`, key)
+	return err
 }
 
 // --- historial ---

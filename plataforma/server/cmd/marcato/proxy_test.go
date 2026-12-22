@@ -66,7 +66,7 @@ func TestLimiteDeIntentosEsPorClienteDetrasDelProxy(t *testing.T) {
 	srv := httptest.NewServer(newAPI(s)) // escucha en 127.0.0.1: hace de proxy local
 	defer srv.Close()
 
-	for i := 0; i < maxFails; i++ {
+	for i := 0; i < freePairFails; i++ {
 		if c := postSessionDesde(t, srv.URL, "203.0.113.1", "1001", "mala"); c != http.StatusUnauthorized {
 			t.Fatalf("clave mala %d: %d", i, c)
 		}

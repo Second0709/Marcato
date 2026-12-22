@@ -967,22 +967,6 @@ func TestCredencialesUsuarioInactivoYErrorDeBase(t *testing.T) {
 	}
 }
 
-func TestLimiteDeIntentos(t *testing.T) {
-	s, _ := newTestService(t)
-	for i := 0; i < maxFails; i++ {
-		if !s.loginAllowed("10.0.0.1") {
-			t.Fatal("aún debía permitirse")
-		}
-		s.loginFailed("10.0.0.1")
-	}
-	if s.loginAllowed("10.0.0.1") {
-		t.Fatal("debía bloquearse tras los fallos")
-	}
-	if !s.loginAllowed("10.0.0.2") {
-		t.Fatal("otro origen no debe verse afectado")
-	}
-}
-
 func TestNombreDeCanal(t *testing.T) {
 	cases := map[string]string{"PJSIP/1001-00000000": "1001", "PJSIP/ab-cd-00000002": "ab-cd"}
 	for in, want := range cases {

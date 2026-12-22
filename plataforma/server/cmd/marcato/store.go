@@ -13,10 +13,17 @@ import (
 // El servicio solo depende de esta interfaz: las pruebas usan una versión en memoria.
 type Store interface {
 	// Usuarios. UserCredentials devuelve ok=false si no existe o está inactivo.
-	UserCredentials(ctx context.Context, username string) (hash string, ok bool, err error)
+	UserCredentials(ctx context.Context, username string) (hash, role string, ok bool, err error)
 	CreateUser(ctx context.Context, u newUser) error
 	SetPassword(ctx context.Context, username, hash string) error
 	SetActive(ctx context.Context, username string, active bool) error
+	SetRole(ctx context.Context, username, role string) error
+
+	// Contadores de intentos de inicio de sesión (limits.go). LoadLimits borra los anteriores a
+	// since y devuelve el resto.
+	LoadLimits(ctx context.Context, since time.Time) ([]limitRow, error)
+	SaveLimit(ctx context.Context, r limitRow) error
+	DeleteLimit(ctx context.Context, key string) error
 
 	// Historial. Se escribe siempre por el recorder (cola asíncrona, en orden).
 	OpenSession(ctx context.Context, s sessionRec) error
