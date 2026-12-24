@@ -185,6 +185,23 @@ func (p *pgStore) SetRole(ctx context.Context, username, role string) error {
 	return p.exec1(ctx, `UPDATE users SET role = $2 WHERE username = $1`, username, role)
 }
 
+func (p *pgStore) Usernames(ctx context.Context) ([]string, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT username FROM users ORDER BY username`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 // --- intentos de inicio de sesión ---
 
 func (p *pgStore) LoadLimits(ctx context.Context, since time.Time) ([]limitRow, error) {

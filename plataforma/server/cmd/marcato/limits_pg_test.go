@@ -49,3 +49,17 @@ func TestPGRolSeLeeYSeCambia(t *testing.T) {
 		}
 	}
 }
+
+func TestPGUsernames(t *testing.T) {
+	st, _ := pgTest(t)
+	ctx := context.Background()
+	for _, u := range []string{"1002", "1001"} {
+		if err := st.CreateUser(ctx, newUser{Username: u, Role: roleAgent, Hash: "h"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.Usernames(ctx)
+	if err != nil || len(got) != 2 || got[0] != "1001" {
+		t.Fatal(got, err)
+	}
+}

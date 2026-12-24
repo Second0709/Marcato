@@ -104,6 +104,16 @@ func (m *memStore) SetRole(ctx context.Context, u, role string) error {
 	return nil
 }
 
+func (m *memStore) Usernames(ctx context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for u := range m.users {
+		out = append(out, u)
+	}
+	return out, nil
+}
+
 func (m *memStore) LoadLimits(ctx context.Context, since time.Time) ([]limitRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

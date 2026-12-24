@@ -244,6 +244,7 @@ func run(ctx context.Context, svc *service, cfg config) error {
 	// a los clientes. Pendiente: reconstruirlo desde Asterisk (sección 11.2).
 	svc.resetAgents("ari_reconnected")
 	svc.log.Info("conectado a ARI", "app", cfg.app)
+	go svc.invalidateIdleSIPKeys(ctx) // aparte: no debe frenar la lectura de eventos
 
 	// Los eventos se procesan en orden, uno a uno, para evitar carreras
 	// entre, por ejemplo, StasisStart y StasisEnd de un mismo canal.

@@ -18,6 +18,7 @@ type Store interface {
 	SetPassword(ctx context.Context, username, hash string) error
 	SetActive(ctx context.Context, username string, active bool) error
 	SetRole(ctx context.Context, username, role string) error
+	Usernames(ctx context.Context) ([]string, error) // todos, activos o no
 
 	// Contadores de intentos de inicio de sesión (limits.go). LoadLimits borra los anteriores a
 	// since y devuelve el resto.
