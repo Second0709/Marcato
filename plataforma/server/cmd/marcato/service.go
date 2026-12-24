@@ -432,27 +432,24 @@ func (s *service) cmdLogin(agentID string) (any, error) {
 }
 
 // cmdLogout cierra la sesión. En DIALING o IN_CALL pide confirmación (sección 8.2).
-func (s *service) cmdLogout(agentID string, confirm bool) (any, error) {
+// cmdLogout cierra todo lo del agente: audio, llamada, sesión e invalida su clave SIP. Para
+// volver a trabajar hay que iniciar sesión con la contraseña. sess es la sesión que lo pide
+// (nil = la que tenga el agente); si ya fue reemplazada no se toca la nueva.
+func (s *service) cmdLogout(agentID string, confirm bool, sess ...*session) (any, error) {
+	unlock := s.lockAgent(agentID)
+	defer unlock()
 	s.mu.Lock()
-	a := s.agents[agentID]
-	if a == nil {
-		if sess := s.byAgent[agentID]; sess != nil {
-			sess.loginUntil = time.Time{} // cancela un login pendiente
-		}
+	if len(sess) > 0 && s.byAgent[agentID] != sess[0] {
 		s.mu.Unlock()
-		return nil, nil // idempotente
+		return nil, cerr("unauthorized", "sesión no válida o caducada")
 	}
-	if (a.state == stateDialing || a.state == stateInCall) && !confirm {
+	if a := s.agents[agentID]; a != nil && (a.state == stateDialing || a.state == stateInCall) && !confirm {
 		s.mu.Unlock()
 		return nil, errConfirm
 	}
-	snap := *a
-	s.removeAgentLocked(a, "logout")
 	s.mu.Unlock()
 	s.log.Info("agente cerró sesión", "agente", agentID)
-	ctx, cancel := ariCtx()
-	defer cancel()
-	s.teardown(ctx, snap, true)
+	s.revokeLocked(agentID, "", revokeLogout)
 	return nil, nil
 }
 
@@ -613,49 +610,49 @@ func decodePayload(raw json.RawMessage, v any) error {
 }
 
 // commands son los comandos que existen; quién puede usar cada uno lo dice permissions (authz.go).
-var commands = map[string]func(s *service, ctx context.Context, agentID string, raw json.RawMessage) (any, error){
-	"agent.login": func(s *service, _ context.Context, id string, _ json.RawMessage) (any, error) {
-		return s.cmdLogin(id)
+var commands = map[string]func(s *service, ctx context.Context, sess *session, raw json.RawMessage) (any, error){
+	"agent.login": func(s *service, _ context.Context, se *session, _ json.RawMessage) (any, error) {
+		return s.cmdLogin(se.agentID)
 	},
-	"agent.logout": func(s *service, _ context.Context, id string, raw json.RawMessage) (any, error) {
+	"agent.logout": func(s *service, _ context.Context, se *session, raw json.RawMessage) (any, error) {
 		var p struct {
 			Confirm bool `json:"confirm"`
 		}
 		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdLogout(id, p.Confirm)
+		return s.cmdLogout(se.agentID, p.Confirm, se)
 	},
-	"agent.pause": func(s *service, _ context.Context, id string, raw json.RawMessage) (any, error) {
+	"agent.pause": func(s *service, _ context.Context, se *session, raw json.RawMessage) (any, error) {
 		var p struct {
 			Reason string `json:"reason"`
 		}
 		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdPause(id, p.Reason)
+		return s.cmdPause(se.agentID, p.Reason)
 	},
-	"agent.resume": func(s *service, _ context.Context, id string, _ json.RawMessage) (any, error) {
-		return s.cmdResume(id)
+	"agent.resume": func(s *service, _ context.Context, se *session, _ json.RawMessage) (any, error) {
+		return s.cmdResume(se.agentID)
 	},
-	"agent.dial_requested": func(s *service, ctx context.Context, id string, raw json.RawMessage) (any, error) {
+	"agent.dial_requested": func(s *service, ctx context.Context, se *session, raw json.RawMessage) (any, error) {
 		var p struct {
 			Number string `json:"number"`
 		}
 		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdDial(ctx, id, p.Number)
+		return s.cmdDial(ctx, se.agentID, p.Number)
 	},
-	"agent.hangup": func(s *service, ctx context.Context, id string, _ json.RawMessage) (any, error) {
-		return s.cmdHangup(ctx, id)
+	"agent.hangup": func(s *service, ctx context.Context, se *session, _ json.RawMessage) (any, error) {
+		return s.cmdHangup(ctx, se.agentID)
 	},
-	"agent.disposition": func(s *service, _ context.Context, id string, raw json.RawMessage) (any, error) {
+	"agent.disposition": func(s *service, _ context.Context, se *session, raw json.RawMessage) (any, error) {
 		var p dispositionArgs
 		if err := decodePayload(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.cmdDisposition(id, p)
+		return s.cmdDisposition(se.agentID, p)
 	},
 }
 
@@ -671,5 +668,5 @@ func (s *service) exec(sess *session, env envelope) (any, error) {
 	}
 	ctx, cancel := ariCtx()
 	defer cancel()
-	return run(s, ctx, sess.agentID, env.Payload)
+	return run(s, ctx, sess, env.Payload)
 }

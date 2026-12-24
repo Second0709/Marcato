@@ -78,6 +78,7 @@ function open_(token) {
     log("←", m);
     if (m.type === "session.snapshot") { ext = m.payload.extension; $("ext").textContent = ext; show(m.payload.agent); }
     if (m.type === "agent.state_changed") show(m.payload.agent);
+    if (m.type === "session.expired") $("sip").textContent = ""; // la clave SIP ya no vale
     if (m.type === "ack" && !m.ok && m.error.code === "confirm_required" && confirm(m.error.message)) {
       send("agent.logout", { confirm: true });
     }

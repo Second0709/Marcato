@@ -624,7 +624,7 @@ func TestLogoutPideConfirmacionEnLlamada(t *testing.T) {
 	if _, err := s.cmdLogout("1001", false); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, f.take(), "DELETE /ari/channels/ch-1001?", "DELETE /ari/bridges/agent-1001?")
+	expect(t, f.take(), "GET /ari/bridges/agent-1001?", "DELETE /ari/channels/ch-1001?", "DELETE /ari/bridges/agent-1001?", "GET /ari/channels?", "DELETE /ari/bridges/agent-1001?")
 	if _, ok := stateNow(s, "1001"); ok {
 		t.Fatal("debía quedar fuera")
 	}
@@ -655,7 +655,7 @@ func TestLogoutPideConfirmacionEnLlamada(t *testing.T) {
 	if _, err := s.cmdLogout("1001", true); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, f.take(), "DELETE /ari/channels/"+callID+"?", "DELETE /ari/channels/ch-1001?", "DELETE /ari/bridges/agent-1001?")
+	expect(t, f.take(), "GET /ari/bridges/agent-1001?", "DELETE /ari/channels/"+callID+"?", "DELETE /ari/channels/ch-1001?", "DELETE /ari/bridges/agent-1001?", "GET /ari/channels?", "DELETE /ari/bridges/agent-1001?")
 }
 
 func TestLogoutSinSesionEsIdempotente(t *testing.T) {
@@ -664,9 +664,8 @@ func TestLogoutSinSesionEsIdempotente(t *testing.T) {
 	if _, err := s.cmdLogout("1001", false); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.take()) != 0 {
-		t.Fatal("no debía llamar a ARI")
-	}
+	// Sin audio no hay nada que colgar, pero se comprueba que no quede ningún canal suyo.
+	expect(t, f.take(), "GET /ari/bridges/agent-1001?", "GET /ari/channels?", "DELETE /ari/bridges/agent-1001?")
 }
 
 func TestAudioPerdidoCierraSesion(t *testing.T) {

@@ -267,17 +267,32 @@ func (s *service) graceExpired(id string, gen uint64) {
 	s.teardown(ctx, snap, true)
 }
 
-// sweep cierra las sesiones caducadas. Se llama periódicamente.
+// sweep cierra las sesiones caducadas e invalida su clave SIP. Se llama periódicamente.
 func (s *service) sweep() {
 	now := time.Now()
 	s.limits.sweep()
+	var expired []*session
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, sess := range s.sessions {
 		if now.After(sess.expires) {
-			s.log.Info("sesión caducada", "agente", sess.agentID)
-			s.dropSessionLocked(sess, "expired")
+			expired = append(expired, sess)
 		}
+	}
+	s.mu.Unlock()
+	for _, sess := range expired {
+		s.expire(sess)
+	}
+}
+
+func (s *service) expire(sess *session) {
+	unlock := s.lockAgent(sess.agentID)
+	defer unlock()
+	s.mu.Lock()
+	current := s.byAgent[sess.agentID] == sess // no tocar una sesión más nueva
+	s.mu.Unlock()
+	if current {
+		s.log.Info("sesión caducada", "agente", sess.agentID)
+		s.revokeLocked(sess.agentID, "", revokeExpired)
 	}
 }
 

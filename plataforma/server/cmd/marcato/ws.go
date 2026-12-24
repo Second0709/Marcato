@@ -78,6 +78,10 @@ func (s *service) handleWS(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case b := <-conn.out:
+				if b == nil { // fin ordenado: todo lo anterior ya se escribió
+					_ = ws.Close(closeExpired, revokeLogout)
+					return
+				}
 				wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
 				err := ws.Write(wctx, websocket.MessageText, b)
 				wcancel()
@@ -109,7 +113,14 @@ func (s *service) handleWS(w http.ResponseWriter, r *http.Request) {
 			s.reply(conn, ackMsg{Type: "ack", OK: false, Error: &errBody{Code: "bad_request", Message: "mensaje ilegible"}})
 			continue
 		}
-		s.reply(conn, s.dispatch(sess, env))
+		ack := s.dispatch(sess, env)
+		s.reply(conn, ack)
+		if env.Type == "agent.logout" && ack.OK && !s.alive(sess) {
+			// La sesión ya no existe: avisar y cerrar cuando la confirmación haya salido.
+			b, _ := json.Marshal(outMsg{Type: "session.expired", TS: time.Now().UTC(), Payload: map[string]string{"reason": revokeLogout}})
+			conn.enqueue(b)
+			conn.enqueue(nil)
+		}
 	}
 }
 

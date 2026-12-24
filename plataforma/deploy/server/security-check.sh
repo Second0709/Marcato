@@ -69,7 +69,8 @@ fi
 # Que no falte ninguna de las pruebas de seguridad (una suite vacía también «pasa»).
 for t in ComandoDenegadoEsForbiddenYDesconocidoEsUnknownType CambiarElRolRevocaLaSesion \
   EsperaProgresivaYRetryAfter ReiniciarElServicioNoBorraLaEspera ConcurrenciaNoSuperaLosFallosLibres \
-  NoHaySecretosEnLosLogs LaClaveDeARINoSaleEnElErrorDeConexion; do
+  NoHaySecretosEnLosLogs LaClaveDeARINoSaleEnElErrorDeConexion \
+  LogoutCierraSesionEInvalidaClaveSIP CaducidadInvalidaClaveSIP; do
   grep -qE -- "^--- PASS: Test$t " <<<"$out" || rep FAIL "Prueba Test$t" "no pasó o no existe"
 done
 n=$(grep -cE '^ *--- SKIP' <<<"$out")

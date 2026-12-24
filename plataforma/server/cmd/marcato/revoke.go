@@ -21,6 +21,8 @@ import (
 const (
 	revokeCredentialsChanged = "credentials_changed" // se cambió su clave
 	revokeUserDisabled       = "user_disabled"       // se desactivó (o borró) el usuario
+	revokeLogout             = "logout"              // el agente pulsó Logout
+	revokeExpired            = "expired"             // caducó su sesión
 )
 
 // sweepPause es la espera entre pasadas de la comprobación final de canales (variable para las pruebas).
@@ -68,6 +70,9 @@ func (s *service) revokeLocked(agentID, expect, reason string) bool {
 		s.removeAgentLocked(a, reason) // LOGGED_OUT con el motivo, y cierra su fila de historial
 	}
 	if sess != nil {
+		if reason == revokeLogout {
+			sess.conn = nil // la conexión la cierra handleWS después de entregar la confirmación
+		}
 		s.dropSessionLocked(sess, reason) // session.expired y corte del canal de eventos
 	}
 	s.mu.Unlock()
@@ -100,6 +105,8 @@ func (s *service) revokeLocked(agentID, expect, reason string) bool {
 		s.log.Error("INCIDENCIA: tras revocar al agente siguen vivos canales suyos", "agente", agentID, "motivo", reason, "canales", left)
 	case left < 0:
 		s.log.Error("INCIDENCIA: no se pudo comprobar que el agente quedara sin canales", "agente", agentID, "motivo", reason)
+	case acted && (reason == revokeLogout || reason == revokeSIPRotated || reason == revokeExpired):
+		s.log.Info("sesión y audio del agente cerrados", "agente", agentID, "motivo", reason, "con_audio", hadAgent, "llamada", snap.callID != "")
 	case acted:
 		s.log.Warn("credenciales del agente revocadas: sesión y llamadas cortadas",
 			"agente", agentID, "motivo", reason, "con_audio", hadAgent, "llamada", snap.callID != "")
