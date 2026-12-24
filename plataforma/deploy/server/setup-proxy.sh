@@ -64,6 +64,11 @@ write_caddyfile() {
 	# Sin ACME ni redirección desde el 80: el certificado es el de mkcert
 	# y el único puerto de entrada es el 443.
 	auto_https off
+
+	# Sin HTTP/3: usa UDP 443, que el cortafuegos no abre.
+	servers {
+		protocols h1 h2
+	}
 }
 
 $(site_list) {

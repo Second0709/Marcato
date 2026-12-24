@@ -43,7 +43,7 @@ cd plataforma\deploy
 vagrant up
 ```
 
-La primera vez descarga la imagen de Ubuntu (~600 MB) y compila Asterisk: de 20 a 40 minutos. Al terminar, la VM queda encendida con Asterisk en marcha. Las contraseñas generadas están en la VM: `vagrant ssh -c "sudo cat /root/marcato-secrets.txt"`.
+La primera vez descarga la imagen de Ubuntu (~600 MB) y compila Asterisk: de 20 a 40 minutos. Al terminar quedan instalados Asterisk, PostgreSQL, Go y Caddy, y abiertos solo 22/tcp, 443/tcp y 10000:10100/udp. El servicio Marcato se arranca aparte (`server/README.md`). Las contraseñas generadas están en la VM: `vagrant ssh -c "sudo cat /root/marcato-secrets.txt"`.
 
 Para cambiar la IP: `$env:MARCATO_IP="192.168.56.20"; vagrant up`.
 
@@ -52,13 +52,13 @@ Comandos útiles: `vagrant ssh`, `vagrant halt` (apagar), `vagrant destroy` (bor
 ### 5. Verificación
 
 ```
-vagrant ssh -c "sudo asterisk -rx 'pjsip show transports'"
-vagrant ssh -c "sudo asterisk -rx 'pjsip show endpoints'"
-vagrant ssh -c "sudo asterisk -rx 'http show status'"
-vagrant ssh -c "sudo asterisk -rx 'module show like transport_websocket'"
+vagrant ssh -c "sudo bash /vagrant/server/lockdown.sh status"
+vagrant ssh -c "sudo bash /vagrant/server/migrate-agents.sh status"
 ```
 
-Debe aparecer `transport-wss`, el endpoint `1001`, HTTPS en el puerto 8089 y el módulo en `Running`. Desde el navegador de Windows, `https://marcato.lab:8089/httpstatus` debe abrir sin aviso de certificado.
+Con el servicio Marcato en marcha, `sudo bash /vagrant/server/security-check.sh` hace la comprobación completa.
+
+Para probar el instalador sin borrar la VM actual: apágala (`vagrant halt`) y, en otra copia limpia del repositorio (sin la carpeta `.vagrant`) con los certificados, ejecuta `$env:MARCATO_VM_NAME="marcato-prueba"; vagrant up`.
 
 ## Ruta manual (con el ISO de Ubuntu)
 
@@ -72,14 +72,14 @@ Si prefieres no usar Vagrant:
    cd Marcato/plataforma/deploy/server
    sudo bash configure-network.sh
    ```
-3. En Windows, genera los certificados (paso 2 de arriba) y cópialos a `plataforma/deploy/certs` de la VM con `scp`, o cópialos después a `/etc/asterisk/keys/` con permisos de lectura para el usuario `asterisk`.
-4. `sudo bash install.sh`, y si no había certificados, `sudo systemctl start asterisk`.
+3. En Windows, genera los certificados (paso 2 de arriba) y cópialos a `plataforma/deploy/certs` de la VM con `scp`, antes de ejecutar el instalador.
+4. `sudo CERT_DIR=$PWD/../certs bash install.sh` (los certificados son obligatorios antes de instalar).
 
 ## Datos de conexión de prueba
 
-- Servidor WSS: `wss://marcato.lab:8089/ws`
-- Usuario SIP: `1001`, dominio `marcato.lab`, contraseña en `/root/marcato-secrets.txt` (dentro de la VM)
-- Extensiones: `600` (eco), `601` (tono de 1004 Hz), `700` (entrega a la aplicación ARI `marcato`, aún sin construir)
+- Servidor SIP: `wss://marcato.lab/sip`
+- Los agentes se crean con `marcato user add` (`server/README.md`); la clave SIP se genera en cada inicio de sesión.
+- Extensiones: `700` desde el agente; `600` a `604` solo las origina el servidor (no existen con `MARCATO_PRODUCTION=1`).
 
 ## Qué se verificó y qué no
 
