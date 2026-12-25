@@ -140,11 +140,11 @@ checks() {
   case "$(ufw status 2>/dev/null | head -n 1)" in
     "Status: active")
       ports=$(ufw status 2>/dev/null | awk '/ALLOW/ {print $1}' | sed 's#/.*##' | sort -u)
-      bad=$(printf '%s\n' "$ports" | grep -vxE '22|443|10000:10100|' || true)
+      bad=$(printf '%s\n' "$ports" | grep -vxE '22|443|10000:20000|' || true)
       if [ -z "$bad" ]; then
-        rep PASS "ufw: solo 22, 443 y 10000:10100 abiertos"
+        rep PASS "ufw: solo 22, 443 y 10000:20000 abiertos"
       else
-        rep FAIL "ufw: solo 22, 443 y 10000:10100 abiertos" "además: $(printf '%s' "$bad" | tr '\n' ' ')"
+        rep FAIL "ufw: solo 22, 443 y 10000:20000 abiertos" "además: $(printf '%s' "$bad" | tr '\n' ' ')"
       fi
       case "$(printf '%s\n' "$ports" | tr '\n' ' ')" in
         *443*) rep PASS "ufw permite el 443" ;;
@@ -182,6 +182,20 @@ checks() {
     esac
   else
     rep INFO "Prueba de origen del WebSocket omitida" "el servicio no está en marcha en 127.0.0.1:8080"
+  fi
+
+  # Capacidad para 500 agentes. El rango RTP se lee de Asterisk; sessionlimit, del archivo
+  # (la consola de Asterisk 20 no lo muestra).
+  out=$(asterisk -rx "http show status" 2>/dev/null; asterisk -rx "rtp show settings" 2>/dev/null)
+  if grep -Eq '^sessionlimit[[:space:]]*=[[:space:]]*2000' "$AST_ETC/http.conf" 2>/dev/null; then
+    rep PASS "http.conf: sessionlimit=2000"
+  else
+    rep FAIL "http.conf: sessionlimit=2000"
+  fi
+  if printf '%s\n' "$out" | grep -Eq 'Port end:[[:space:]]*20000'; then
+    rep PASS "Asterisk usa el rango RTP hasta 20000"
+  else
+    rep FAIL "Asterisk usa el rango RTP hasta 20000" "¿falta reiniciar Asterisk?"
   fi
 
   # Los endpoints SIP de los agentes solo deben alcanzar la 700 (punto 1).

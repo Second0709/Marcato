@@ -2,7 +2,7 @@
 # =============================================================================
 # install.sh — deja un Ubuntu Server 24.04 como el servidor de Marcato (hito 5.0):
 # Asterisk (desde el código fuente), PostgreSQL, Go, Caddy en el 443 y ufw con
-# solo 22/tcp, 443/tcp y 10000:10100/udp.
+# solo 22/tcp, 443/tcp y 10000:20000/udp.
 #
 #   sudo bash install.sh
 #
@@ -92,7 +92,9 @@ chown -R asterisk:asterisk "$AST_ETC" /var/lib/asterisk /var/log/asterisk /var/s
 
 echo "== Cortafuegos =="
 ufw allow 22/tcp
-ufw allow 10000:10100/udp
+ufw allow 10000:20000/udp
+# Rango anterior (en una VM nueva no hace nada).
+ufw delete allow 10000:10100/udp >/dev/null 2>&1 || true
 # Reglas de instalaciones anteriores (en una VM nueva no hacen nada).
 ufw delete allow 8089/tcp >/dev/null 2>&1 || true
 ufw delete allow from 192.168.56.0/24 to any port 8080 proto tcp >/dev/null 2>&1 || true
